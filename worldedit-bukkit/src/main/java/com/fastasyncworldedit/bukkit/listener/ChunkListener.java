@@ -4,11 +4,8 @@ import com.fastasyncworldedit.bukkit.FaweBukkit;
 import com.fastasyncworldedit.core.Fawe;
 import com.fastasyncworldedit.core.configuration.Settings;
 import com.fastasyncworldedit.core.util.FaweTimer;
-import com.fastasyncworldedit.core.util.MathMan;
 import com.fastasyncworldedit.core.util.TaskManager;
 import com.sk89q.worldedit.internal.util.LogManagerCompat;
-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import org.apache.logging.log4j.Logger;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
@@ -45,6 +42,13 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.util.Vector;
 
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+
 /**
  * @deprecated FAWE is not necessarily the tool you want to use to limit certain tick actions, e.g. fireworks or elytra flying.
  * The code is untouched since the 1.12 era and there is no guarantee that it will work or will be maintained in the future.
@@ -53,8 +57,8 @@ import org.bukkit.util.Vector;
 public abstract class ChunkListener implements Listener {
 
     private static final Logger LOGGER = LogManagerCompat.getLogger();
-    protected int rateLimit = 0;
-    protected Location lastCancelPos;
+    protected final AtomicInteger rateLimit = new AtomicInteger();
+    protected volatile Location lastCancelPos;
     private final int[] badLimit = new int[]{Settings.settings().TICK_LIMITER.PHYSICS_MS,
             Settings.settings().TICK_LIMITER.FALLING, Settings.settings().TICK_LIMITER.ITEMS};
 
@@ -68,21 +72,15 @@ public abstract class ChunkListener implements Listener {
                 if (tmpLoc != null) {
                     LOGGER.info("[FAWE Tick Limiter] Detected and cancelled physics lag source at {}", tmpLoc);
                 }
-                rateLimit--;
+                rateLimit.decrementAndGet();
                 physicsFreeze = false;
                 itemFreeze = false;
-                lastZ = Integer.MIN_VALUE;
-                physSkip = 0;
-                physCancelPair = Long.MIN_VALUE;
-                physCancel = false;
+                interval++;
                 lastCancelPos = null;
 
                 counter.clear();
-                for (Long2ObjectMap.Entry<Boolean> entry : badChunks.long2ObjectEntrySet()) {
-                    long key = entry.getLongKey();
-                    int x = MathMan.unpairIntX(key);
-                    int z = MathMan.unpairIntY(key);
-                    counter.put(key, badLimit);
+                for (ChunkKey key : badChunks) {
+                    counter.put(key, new AtomicIntegerArray(badLimit));
                 }
                 badChunks.clear();
             }, Settings.settings().TICK_LIMITER.INTERVAL);
@@ -97,36 +95,56 @@ public abstract class ChunkListener implements Listener {
      * @deprecated see {@link com.fastasyncworldedit.bukkit.listener.ChunkListener} for an explanation of the deprecation
      */
     @Deprecated(since = "2.0.0")
-    public static boolean physicsFreeze = false;
+    public static volatile boolean physicsFreeze = false;
     /**
      * @deprecated see {@link com.fastasyncworldedit.bukkit.listener.ChunkListener} for an explanation of the deprecation
      */
     @Deprecated(since = "2.0.0")
-    public static boolean itemFreeze = false;
+    public static volatile boolean itemFreeze = false;
 
-    protected final Long2ObjectOpenHashMap<Boolean> badChunks = new Long2ObjectOpenHashMap<>();
-    private final Long2ObjectOpenHashMap<int[]> counter = new Long2ObjectOpenHashMap<>();
-    private int lastX = Integer.MIN_VALUE;
-    private int lastZ = Integer.MIN_VALUE;
-    private int[] lastCount;
+    // A server may tick its worlds, or parts of a world, on several threads: they share what is counted in each chunk, and each has its
+    // own time to spend on physics
+    protected final Set<ChunkKey> badChunks = ConcurrentHashMap.newKeySet();
+    private final Map<ChunkKey, AtomicIntegerArray> counter = new ConcurrentHashMap<>();
+    private final ThreadLocal<Physics> physics = ThreadLocal.withInitial(Physics::new);
+    private volatile int interval;
+
+    protected record ChunkKey(UUID world, int x, int z) {
+
+        ChunkKey(Block block) {
+            this(block.getWorld().getUID(), block.getX() >> 4, block.getZ() >> 4);
+        }
+
+    }
+
+    protected static final class Physics {
+
+        private int interval;
+        int skip;
+        boolean cancel;
+        ChunkKey cancelled;
+        long start;
+        long tick;
+
+    }
+
+    protected final Physics physics() {
+        Physics physics = this.physics.get();
+        if (physics.interval != interval) {
+            physics.interval = interval;
+            physics.skip = 0;
+            physics.cancelled = null;
+            physics.cancel = false;
+        }
+        return physics;
+    }
 
     /**
      * @deprecated see {@link com.fastasyncworldedit.bukkit.listener.ChunkListener} for an explanation of the deprecation
      */
     @Deprecated(since = "2.0.0")
-    public int[] getCount(int cx, int cz) {
-        if (lastX == cx && lastZ == cz) {
-            return lastCount;
-        }
-        lastX = cx;
-        lastZ = cz;
-        long pair = MathMan.pairInt(cx, cz);
-        int[] tmp = lastCount = counter.get(pair);
-        if (tmp == null) {
-            lastCount = tmp = new int[3];
-            counter.put(pair, tmp);
-        }
-        return tmp;
+    protected AtomicIntegerArray getCount(ChunkKey chunk) {
+        return counter.computeIfAbsent(chunk, k -> new AtomicIntegerArray(3));
     }
 
     /**
@@ -142,21 +160,15 @@ public abstract class ChunkListener implements Listener {
 
     }
 
-    protected int physSkip;
-    protected boolean physCancel;
-    protected long physCancelPair;
-
-    protected long physStart;
-    protected long physTick;
-
     /**
      * @deprecated see {@link com.fastasyncworldedit.bukkit.listener.ChunkListener} for an explanation of the deprecation
      */
     @Deprecated(since = "2.0.0")
     public final void reset() {
-        physSkip = 0;
-        physStart = System.currentTimeMillis();
-        physCancel = false;
+        Physics physics = physics();
+        physics.skip = 0;
+        physics.start = System.currentTimeMillis();
+        physics.cancel = false;
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -250,28 +262,28 @@ public abstract class ChunkListener implements Listener {
             event.setCancelled(true);
             return;
         }
-        if (physCancel) {
-            Block block = event.getBlock();
-            long pair = MathMan.pairInt(block.getX() >> 4, block.getZ() >> 4);
-            if (physCancelPair == pair) {
+        Physics physics = physics();
+        if (physics.cancel) {
+            ChunkKey chunk = new ChunkKey(event.getBlock());
+            if (chunk.equals(physics.cancelled)) {
                 event.setCancelled(true);
                 return;
             }
-            if (badChunks.containsKey(pair)) {
-                physCancelPair = pair;
+            if (badChunks.contains(chunk)) {
+                physics.cancelled = chunk;
                 event.setCancelled(true);
                 return;
             }
         } else {
-            if ((++physSkip & 1023) != 0) {
+            if ((++physics.skip & 1023) != 0) {
                 return;
             }
             FaweTimer timer = Fawe.instance().getTimer();
-            if (timer.getTick() != physTick) {
-                physTick = timer.getTick();
-                physStart = System.currentTimeMillis();
+            if (timer.getTick() != physics.tick) {
+                physics.tick = timer.getTick();
+                physics.start = System.currentTimeMillis();
                 return;
-            } else if (System.currentTimeMillis() - physStart
+            } else if (System.currentTimeMillis() - physics.start
                     < Settings.settings().TICK_LIMITER.PHYSICS_MS) {
                 return;
             }
@@ -280,22 +292,24 @@ public abstract class ChunkListener implements Listener {
         int depth = getDepth(e);
         if (depth >= 256) {
             if (containsSetAir(e, event)) {
-                Block block = event.getBlock();
-                int cx = block.getX() >> 4;
-                int cz = block.getZ() >> 4;
-                physCancelPair = MathMan.pairInt(cx, cz);
-                if (rateLimit <= 0) {
-                    rateLimit = 20;
-                    lastCancelPos = block.getLocation();
-                }
-                cancelNearby(cx, cz);
-                event.setCancelled(true);
-                physCancel = true;
+                cancelPhysics(event, physics);
                 return;
             }
         }
-        physSkip = 1;
-        physCancel = false;
+        physics.skip = 1;
+        physics.cancel = false;
+    }
+
+    protected void cancelPhysics(BlockPhysicsEvent event, Physics physics) {
+        Block block = event.getBlock();
+        physics.cancelled = new ChunkKey(block);
+        if (rateLimit.get() <= 0) {
+            rateLimit.set(20);
+            lastCancelPos = block.getLocation();
+        }
+        cancelNearby(physics.cancelled);
+        event.setCancelled(true);
+        physics.cancel = true;
     }
 
     protected boolean containsSetAir(Exception e, BlockPhysicsEvent event) {
@@ -313,27 +327,14 @@ public abstract class ChunkListener implements Listener {
         return false;
     }
 
-    protected void cancelNearby(int cx, int cz) {
-        cancel(cx, cz);
-        cancel(cx + 1, cz);
-        cancel(cx - 1, cz);
-        cancel(cx, cz + 1);
-        cancel(cx, cz - 1);
-        cancel(cx - 1, cz - 1);
-        cancel(cx - 1, cz + 1);
-        cancel(cx + 1, cz - 1);
-        cancel(cx + 1, cz + 1);
-    }
-
-    private void cancel(int cx, int cz) {
-        long key = MathMan.pairInt(cx, cz);
-        badChunks.put(key, (Boolean) true);
-        counter.put(key, badLimit);
-        int[] count = getCount(cx, cz);
-        count[0] = Integer.MAX_VALUE;
-        count[1] = Integer.MAX_VALUE;
-        count[2] = Integer.MAX_VALUE;
-
+    protected void cancelNearby(ChunkKey chunk) {
+        for (int x = chunk.x() - 1; x <= chunk.x() + 1; x++) {
+            for (int z = chunk.z() - 1; z <= chunk.z() + 1; z++) {
+                ChunkKey key = new ChunkKey(chunk.world(), x, z);
+                badChunks.add(key);
+                counter.put(key, new AtomicIntegerArray(new int[]{Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE}));
+            }
+        }
     }
 
     // Falling
@@ -344,28 +345,25 @@ public abstract class ChunkListener implements Listener {
             return;
         }
         Block block = event.getBlock();
-        int x = block.getX();
-        int z = block.getZ();
-        int cx = x >> 4;
-        int cz = z >> 4;
-        int[] count = getCount(cx, cz);
-        if (count[1] >= Settings.settings().TICK_LIMITER.FALLING) {
+        ChunkKey chunk = new ChunkKey(block);
+        AtomicIntegerArray count = getCount(chunk);
+        if (count.get(1) >= Settings.settings().TICK_LIMITER.FALLING) {
             event.setCancelled(true);
             return;
         }
         if (event.getEntityType() == EntityType.FALLING_BLOCK) {
-            if (++count[1] >= Settings.settings().TICK_LIMITER.FALLING) {
+            if (count.incrementAndGet(1) >= Settings.settings().TICK_LIMITER.FALLING) {
 
                 // Only cancel falling blocks when it's lagging
                 if (Fawe.instance().getTimer().getTPS() < 18) {
-                    cancelNearby(cx, cz);
-                    if (rateLimit <= 0) {
-                        rateLimit = 20;
+                    cancelNearby(chunk);
+                    if (rateLimit.get() <= 0) {
+                        rateLimit.set(20);
                         lastCancelPos = block.getLocation();
                     }
                     event.setCancelled(true);
                 } else {
-                    count[1] = 0;
+                    count.set(1, 0);
                 }
             }
         }
@@ -378,18 +376,17 @@ public abstract class ChunkListener implements Listener {
             return;
         }
         Location loc = event.getLocation();
-        int cx = loc.getBlockX() >> 4;
-        int cz = loc.getBlockZ() >> 4;
-        int[] count = getCount(cx, cz);
-        if (count[2] >= Settings.settings().TICK_LIMITER.ITEMS) {
+        ChunkKey chunk = new ChunkKey(loc.getWorld().getUID(), loc.getBlockX() >> 4, loc.getBlockZ() >> 4);
+        AtomicIntegerArray count = getCount(chunk);
+        if (count.get(2) >= Settings.settings().TICK_LIMITER.ITEMS) {
             event.setCancelled(true);
             return;
         }
-        if (++count[2] >= Settings.settings().TICK_LIMITER.ITEMS) {
+        if (count.incrementAndGet(2) >= Settings.settings().TICK_LIMITER.ITEMS) {
             cleanup(loc.getChunk());
-            cancelNearby(cx, cz);
-            if (rateLimit <= 0) {
-                rateLimit = 20;
+            cancelNearby(chunk);
+            if (rateLimit.get() <= 0) {
+                rateLimit.set(20);
                 LOGGER.warn(
                         "[FAWE `tick-limiter`] Detected and cancelled item lag source at {}", loc);
             }
