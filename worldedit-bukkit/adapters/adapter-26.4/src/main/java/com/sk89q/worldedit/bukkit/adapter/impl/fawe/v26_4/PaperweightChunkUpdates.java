@@ -23,6 +23,7 @@ import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.TicketType;
+import net.minecraft.util.Util;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LightLayer;
@@ -346,8 +347,8 @@ final class PaperweightChunkUpdates {
         }
         if (plain != null && UNFINISHED_PACKET != null) {
             ClientboundLevelChunkWithLightPacket packet = plain;
-            // It holds the packets behind it until then
-            Fawe.instance().getQueueHandler().async(() -> {
+            // It holds the packets behind it until then, so it does not wait behind the history of a large edit
+            Util.backgroundExecutor().execute(() -> {
                 try {
                     FINISH_PACKET.invoke(packet);
                 } catch (Throwable t) {

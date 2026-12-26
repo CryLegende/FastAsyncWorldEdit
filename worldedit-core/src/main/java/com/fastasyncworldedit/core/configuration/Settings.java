@@ -607,10 +607,11 @@ public class Settings extends Config {
 
         @Comment({
                 "How many blocks an edit has to change in a chunk for the whole chunk to be sent to the players who see it",
-                " - Up to this, only the changed blocks are sent: the game of a player takes 0.5ms for a thousand of them",
+                " - Up to this, only the changed blocks are sent: the game of a player takes 0.5 to 2ms for a thousand of them, as it works",
+                "   their light out itself",
                 " - A whole chunk takes it less time, but it then has to draw all of the chunk again, and to download 5 times as much"
         })
-        public int CHUNK_PACKET_BLOCKS = 3000;
+        public int CHUNK_PACKET_BLOCKS = 1500;
 
         @Comment({
                 "Loading the right amount of chunks beforehand can speed up operations",
