@@ -1,18 +1,20 @@
 package com.sk89q.worldedit.bukkit.adapter.impl.fawe.v26_4;
 
 import com.fastasyncworldedit.core.Fawe;
-import com.fastasyncworldedit.core.math.IntPair;
 import com.fastasyncworldedit.core.util.TaskManager;
-import com.fastasyncworldedit.core.util.task.RunnableVal;
+import com.sk89q.worldedit.WorldEditException;
 import com.sk89q.worldedit.bukkit.BukkitAdapter;
 import com.sk89q.worldedit.internal.block.BlockStateIdAccess;
+import com.sk89q.worldedit.internal.util.LogManagerCompat;
 import com.sk89q.worldedit.internal.wna.WorldNativeAccess;
+import com.sk89q.worldedit.math.BlockVector3;
 import com.sk89q.worldedit.util.SideEffect;
 import com.sk89q.worldedit.util.SideEffectSet;
+import com.sk89q.worldedit.world.block.BaseBlock;
 import com.sk89q.worldedit.world.block.BlockState;
+import com.sk89q.worldedit.world.block.BlockStateHolder;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.FullChunkStatus;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.world.level.Level;
@@ -21,6 +23,7 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.redstone.ExperimentalRedstoneUtils;
 import net.minecraft.world.level.storage.ValueInput;
+import org.apache.logging.log4j.Logger;
 import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.craftbukkit.block.data.CraftBlockData;
 import org.bukkit.event.block.BlockPhysicsEvent;
@@ -28,19 +31,24 @@ import org.enginehub.linbus.tree.LinCompoundTag;
 
 import javax.annotation.Nullable;
 import java.lang.ref.WeakReference;
-import java.util.Collections;
-import java.util.HashSet;
+import java.util.ArrayDeque;
 import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Queue;
 
 import static com.sk89q.worldedit.bukkit.adapter.impl.fawe.v26_4.PaperweightPlatformAdapter.createInput;
 
 public class PaperweightFaweWorldNativeAccess implements WorldNativeAccess<LevelChunk,
         net.minecraft.world.level.block.state.BlockState, BlockPos> {
 
+    private static final Logger LOGGER = LogManagerCompat.getLogger();
+
     private static final int UPDATE = 1;
     private static final int NOTIFY = 2;
+    private static final int MAX_WAITING = 1024;
+    /**
+     * The main thread has little time for this in a tick
+     */
+    private static final int CHANGES_PER_TASK = 64;
     private static final Direction[] NEIGHBOUR_ORDER = {
             Direction.EAST,
             Direction.WEST,
@@ -51,21 +59,88 @@ public class PaperweightFaweWorldNativeAccess implements WorldNativeAccess<Level
     };
     private final PaperweightFaweAdapter paperweightFaweAdapter;
     private final WeakReference<Level> level;
-    private final AtomicInteger lastTick;
-    private final Set<CachedChange> cachedChanges = new HashSet<>();
-    private final Set<IntPair> cachedChunksToSend = new HashSet<>();
+    /**
+     * What other threads want done, in order: only the main thread may
+     */
+    private final Queue<Runnable> waiting = new ArrayDeque<>();
     private SideEffectSet sideEffectSet;
 
     public PaperweightFaweWorldNativeAccess(PaperweightFaweAdapter paperweightFaweAdapter, WeakReference<Level> level) {
         this.paperweightFaweAdapter = paperweightFaweAdapter;
         this.level = level;
-        // Use the actual tick as minecraft-defined so we don't try to force blocks into the world when the server's already lagging.
-        //  - With the caveat that we don't want to have too many cached changed (1024) so we'd flush those at 1024 anyway.
-        this.lastTick = new AtomicInteger(MinecraftServer.currentTick);
     }
 
     private Level getLevel() {
         return Objects.requireNonNull(level.get(), "The reference to the world was lost");
+    }
+
+    @Override
+    public <B extends BlockStateHolder<B>> boolean setBlock(BlockVector3 position, B block, SideEffectSet sideEffects) throws
+            WorldEditException {
+        if (Fawe.isTickThread()) {
+            return WorldNativeAccess.super.setBlock(position, block, sideEffects);
+        }
+        BlockVector3 at = position.toImmutable();
+        doLater(() -> {
+            try {
+                WorldNativeAccess.super.setBlock(at, block, sideEffects);
+            } catch (WorldEditException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        BlockState old = paperweightFaweAdapter.adapt(getBlockState(getChunk(at.x() >> 4, at.z() >> 4), getPosition(at.x(), at.y(), at.z())));
+        return old != block.toImmutableState() || block instanceof BaseBlock baseBlock && baseBlock.getNbt() != null;
+    }
+
+    @Override
+    public void applySideEffects(BlockVector3 position, BlockState previousType, SideEffectSet sideEffectSet) {
+        if (Fawe.isTickThread()) {
+            WorldNativeAccess.super.applySideEffects(position, previousType, sideEffectSet);
+        } else {
+            BlockVector3 at = position.toImmutable();
+            doLater(() -> WorldNativeAccess.super.applySideEffects(at, previousType, sideEffectSet));
+        }
+    }
+
+    private void doLater(Runnable change) {
+        int count;
+        synchronized (waiting) {
+            waiting.add(change);
+            count = waiting.size();
+        }
+        if (count == 1) {
+            // Not only when flushed: whoever changes blocks one by one may never do so
+            Fawe.instance().getQueueHandler().syncLater(() -> doSome(true));
+        } else if (count >= MAX_WAITING) {
+            flush();
+        }
+    }
+
+    /**
+     * On the main thread, do the next changes.
+     *
+     * @param all if another task has to do those that are then left
+     * @return if some are left
+     */
+    private boolean doSome(boolean all) {
+        for (int i = 0; i < CHANGES_PER_TASK; i++) {
+            Runnable change;
+            synchronized (waiting) {
+                change = waiting.poll();
+            }
+            if (change == null) {
+                return false;
+            }
+            try {
+                change.run();
+            } catch (Throwable t) {
+                LOGGER.error("Could not change a block in world {}", getLevel().getWorld().getName(), t);
+            }
+        }
+        if (all) {
+            Fawe.instance().getQueueHandler().syncLater(() -> doSome(true));
+        }
+        return true;
     }
 
     @Override
@@ -93,27 +168,11 @@ public class PaperweightFaweWorldNativeAccess implements WorldNativeAccess<Level
 
     @Nullable
     @Override
-    public synchronized net.minecraft.world.level.block.state.BlockState setBlockState(
+    public net.minecraft.world.level.block.state.BlockState setBlockState(
             LevelChunk levelChunk, BlockPos blockPos,
             net.minecraft.world.level.block.state.BlockState blockState
     ) {
-        int currentTick = MinecraftServer.currentTick;
-        if (Fawe.isMainThread()) {
-            return levelChunk.setBlockState(blockPos, blockState,
-                    this.sideEffectSet.shouldApply(SideEffect.UPDATE) ? 0 : 512
-            );
-        }
-        // Since FAWE is.. Async we need to do it on the main thread (wooooo.. :( )
-        cachedChanges.add(new CachedChange(levelChunk, blockPos, blockState));
-        cachedChunksToSend.add(new IntPair(levelChunk.locX, levelChunk.locZ));
-        boolean nextTick = lastTick.get() > currentTick;
-        if (nextTick || cachedChanges.size() >= 1024) {
-            if (nextTick) {
-                lastTick.set(currentTick);
-            }
-            flushAsync(nextTick);
-        }
-        return blockState;
+        return levelChunk.setBlockState(blockPos, blockState, this.sideEffectSet.shouldApply(SideEffect.UPDATE) ? 0 : 512);
     }
 
     @Override
@@ -236,61 +295,22 @@ public class PaperweightFaweWorldNativeAccess implements WorldNativeAccess<Level
         getLevel().updatePOIOnBlockStateChange(blockPos, oldState, newState);
     }
 
-    private synchronized void flushAsync(final boolean sendChunks) {
-        final Set<CachedChange> changes = Set.copyOf(cachedChanges);
-        cachedChanges.clear();
-        final Set<IntPair> toSend;
-        if (sendChunks) {
-            toSend = Set.copyOf(cachedChunksToSend);
-            cachedChunksToSend.clear();
-        } else {
-            toSend = Collections.emptySet();
-        }
-        RunnableVal<Object> runnableVal = new RunnableVal<>() {
-            @Override
-            public void run(Object value) {
-                changes.forEach(cc -> cc.levelChunk.setBlockState(cc.blockPos, cc.blockState,
-                        sideEffectSet.shouldApply(SideEffect.UPDATE) ? 0 : 512
-                ));
-                if (!sendChunks) {
-                    return;
-                }
-                for (IntPair chunk : toSend) {
-                    PaperweightPlatformAdapter.sendChunk(chunk, getLevel().getWorld().getHandle(), chunk.x(), chunk.z());
-                }
-            }
-        };
-        TaskManager.taskManager().async(() -> TaskManager.taskManager().sync(runnableVal));
-    }
-
+    /**
+     * Have the main thread do what other threads want done, and wait for it.
+     */
     @Override
-    public synchronized void flush() {
-        RunnableVal<Object> runnableVal = new RunnableVal<>() {
-            @Override
-            public void run(Object value) {
-                cachedChanges.forEach(cc -> cc.levelChunk.setBlockState(cc.blockPos, cc.blockState,
-                        sideEffectSet.shouldApply(SideEffect.UPDATE) ? 0 : 512
-                ));
-                for (IntPair chunk : cachedChunksToSend) {
-                    PaperweightPlatformAdapter.sendChunk(chunk, getLevel().getWorld().getHandle(), chunk.x(), chunk.z());
-                }
-            }
-        };
-        if (Fawe.isMainThread()) {
-            runnableVal.run();
-        } else {
-            TaskManager.taskManager().sync(runnableVal);
+    public void flush() {
+        if (Fawe.isTickThread() && !Fawe.isMainThread()) {
+            // The main thread waits for this one
+            return;
         }
-        cachedChanges.clear();
-        cachedChunksToSend.clear();
-    }
-
-    private record CachedChange(
-            LevelChunk levelChunk,
-            BlockPos blockPos,
-            net.minecraft.world.level.block.state.BlockState blockState
-    ) {
-
+        boolean left;
+        synchronized (waiting) {
+            left = !waiting.isEmpty();
+        }
+        while (left) {
+            left = TaskManager.taskManager().sync(() -> doSome(false));
+        }
     }
 
 }

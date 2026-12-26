@@ -23,6 +23,9 @@ public class EntityInBlockRemovingProcessor implements IBatchProcessor {
 
     @Override
     public IChunkSet processSet(final IChunk chunk, final IChunkGet get, final IChunkSet set) {
+        if (get.settlesItself()) {
+            return set;
+        }
         try {
             for (CompoundTag tag : get.getEntities()) {
                 // Empty tags for seemingly non-existent entities can exist?

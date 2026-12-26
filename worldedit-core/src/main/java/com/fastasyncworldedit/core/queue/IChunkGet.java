@@ -125,6 +125,15 @@ public interface IChunkGet extends IBlocks, Trimable, InputExtent, ITileInput {
     void setHeightmapToGet(HeightMapType type, int[] data);
 
     /**
+     * If applying a set to this chunk also settles what depends on its blocks: its height maps, its light, and the entities the new
+     * blocks would bury. It then does so from the blocks the chunk really holds at that time, so nothing of it has to be worked out
+     * beforehand or fixed afterwards.
+     */
+    default boolean settlesItself() {
+        return false;
+    }
+
+    /**
      * Max y value for the chunk's world (inclusive)
      */
     int getMaxY();

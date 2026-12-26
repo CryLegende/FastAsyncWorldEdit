@@ -1,9 +1,11 @@
 package com.sk89q.worldedit.bukkit.adapter.impl.fawe.v26_4;
 
 import com.fastasyncworldedit.bukkit.adapter.FaweAdapter;
+import com.fastasyncworldedit.core.FaweCache;
 import com.fastasyncworldedit.core.entity.LazyBaseEntity;
 import com.fastasyncworldedit.core.extent.processor.PlacementStateProcessor;
 import com.fastasyncworldedit.core.extent.processor.lighting.RelighterFactory;
+import com.fastasyncworldedit.core.math.BitArrayUnstretched;
 import com.fastasyncworldedit.core.nbt.FaweCompoundTag;
 import com.fastasyncworldedit.core.queue.IBatchProcessor;
 import com.fastasyncworldedit.core.queue.IChunkGet;
@@ -54,6 +56,8 @@ import com.sk89q.worldedit.world.generation.TreeType;
 import com.sk89q.worldedit.world.item.ItemType;
 import com.sk89q.worldedit.world.registry.BlockMaterial;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.IdMap;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.SectionPos;
@@ -397,6 +401,35 @@ public final class PaperweightFaweAdapter extends FaweAdapter<net.minecraft.nbt.
                 return BlockTypesCache.ReservedIDs.AIR;
             }
         }
+    }
+
+    /**
+     * {@return the FAWE ordinal of each block of a section, by {@code y << 8 | z << 4 | x}, in a new array}
+     */
+    char[] toOrdinals(PaperweightContainerState<net.minecraft.world.level.block.state.BlockState> state) {
+        char[] blocks = new char[FaweCache.INSTANCE.BLOCKS_PER_LAYER];
+        int bits = state.data().storage().getBits();
+        if (bits == 0) {
+            Arrays.fill(blocks, adaptToChar(state.entries().getFirst()));
+            return blocks;
+        }
+        new BitArrayUnstretched(bits, blocks.length, state.raw()).toRaw(blocks);
+        if (state.entries() == null) {
+            mapFromGlobalPalette(blocks);
+            return blocks;
+        }
+        char[] ordinals = new char[state.entries().size()];
+        for (int i = 0; i < ordinals.length; i++) {
+            ordinals[i] = adaptToChar(state.entries().get(i));
+        }
+        for (int i = 0; i < blocks.length; i++) {
+            blocks[i] = ordinals[blocks[i]];
+        }
+        return blocks;
+    }
+
+    IdMap<Holder<Biome>> getBiomeIdMap(ServerLevel level) {
+        return level.registryAccess().lookupOrThrow(BIOME).asHolderIdMap();
     }
 
     public char ibdIDToOrdinal(int id) {

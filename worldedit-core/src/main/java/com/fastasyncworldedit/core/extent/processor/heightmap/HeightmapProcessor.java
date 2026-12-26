@@ -46,6 +46,9 @@ public class HeightmapProcessor implements IBatchProcessor {
 
     @Override
     public IChunkSet processSet(IChunk chunk, IChunkGet get, IChunkSet set) {
+        if (get.settlesItself()) {
+            return set;
+        }
         // each heightmap gets one 16*16 array
         int[][] heightmaps = new int[TYPES.length][BLOCKS_PER_Y];
         byte[] updated = new byte[BLOCKS_PER_Y];

@@ -1,5 +1,6 @@
 package com.sk89q.worldedit.bukkit.adapter.impl.fawe.v26_4;
 
+import com.fastasyncworldedit.core.Fawe;
 import com.fastasyncworldedit.core.configuration.Settings;
 import com.fastasyncworldedit.core.extent.processor.ProcessorScope;
 import com.fastasyncworldedit.core.queue.IBatchProcessor;
@@ -16,8 +17,15 @@ import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.Fluids;
 
 import javax.annotation.Nullable;
+import java.util.ArrayDeque;
+import java.util.Queue;
 
 public class PaperweightPostProcessor implements IBatchProcessor {
+
+    /**
+     * A lake takes many ticks to schedule: the main thread does it by tasks of this length
+     */
+    private static final long TICKS_NANOS = 200_000;
 
     @Override
     public IChunkSet processSet(final IChunk chunk, final IChunkGet get, final IChunkSet set) {
@@ -33,6 +41,7 @@ public class PaperweightPostProcessor implements IBatchProcessor {
             return;
         }
         PaperweightGetBlocks_Copy getBlocks = (PaperweightGetBlocks_Copy) iChunkGet;
+        Queue<FluidTick> ticks = new ArrayDeque<>();
         layer:
         for (int layer = iChunkSet.getMinSectionPosition(); layer <= iChunkSet.getMaxSectionPosition(); layer++) {
             char[] set = iChunkSet.loadIfPresent(layer);
@@ -88,7 +97,7 @@ public class PaperweightPostProcessor implements IBatchProcessor {
                 BlockPos position = new BlockPos((chunk.getX() << 4) + x, (layer << 4) + y, (chunk.getZ() << 4) + z);
                 if (liquid || replacedWasLiquid) {
                     if (liquid) {
-                        addFluid(getBlocks.serverLevel, state, position);
+                        ticks.add(new FluidTick(state, position));
                         continue;
                     }
                     // If the replaced fluid (is?) adjacent to water. Do not bother to check adjacent chunks(sections) as this
@@ -97,9 +106,12 @@ public class PaperweightPostProcessor implements IBatchProcessor {
                     if (!wasAdjacentToWater(get, set, i, x, y, z)) {
                         continue;
                     }
-                    addFluid(getBlocks.serverLevel, replacedState, position);
+                    ticks.add(new FluidTick(replacedState, position));
                 }
             }
+        }
+        if (!ticks.isEmpty()) {
+            Fawe.instance().getQueueHandler().syncLater(() -> schedule(getBlocks.serverLevel, ticks));
         }
     }
 
@@ -156,14 +168,27 @@ public class PaperweightPostProcessor implements IBatchProcessor {
         return BlockState.getFromOrdinal(ordinal).getMaterial().isLiquid();
     }
 
-    private void addFluid(final ServerLevel serverLevel, final BlockState replacedState, final BlockPos position) {
-        // Source and flowing states share a fluid type in 26.4
-        Fluid type = replacedState.getBlockType() == BlockTypes.LAVA ? Fluids.LAVA : Fluids.WATER;
-        serverLevel.scheduleTick(
-                position,
-                type,
-                type.getTickDelay(serverLevel)
-        );
+    @Nullable
+    private static Void schedule(ServerLevel serverLevel, Queue<FluidTick> ticks) {
+        long start = System.nanoTime();
+        while (!ticks.isEmpty()) {
+            FluidTick tick = ticks.remove();
+            serverLevel.scheduleTick(tick.position, tick.fluid, tick.fluid.getTickDelay(serverLevel));
+            if (System.nanoTime() - start > TICKS_NANOS && !ticks.isEmpty()) {
+                Fawe.instance().getQueueHandler().syncLater(() -> schedule(serverLevel, ticks));
+                break;
+            }
+        }
+        return null;
+    }
+
+    private record FluidTick(Fluid fluid, BlockPos position) {
+
+        private FluidTick(BlockState state, BlockPos position) {
+            // Source and flowing states share a fluid type in 26.4
+            this(state.getBlockType() == BlockTypes.LAVA ? Fluids.LAVA : Fluids.WATER, position);
+        }
+
     }
 
 }

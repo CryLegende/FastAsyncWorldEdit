@@ -7,7 +7,6 @@ import com.fastasyncworldedit.core.queue.IChunk;
 import com.fastasyncworldedit.core.queue.IChunkGet;
 import com.fastasyncworldedit.core.queue.IChunkSet;
 import com.fastasyncworldedit.core.queue.IQueueExtent;
-import com.fastasyncworldedit.core.util.NbtUtils;
 import com.sk89q.worldedit.internal.util.LogManagerCompat;
 import com.sk89q.worldedit.math.BlockVector3;
 import com.sk89q.worldedit.world.biome.BiomeType;
@@ -19,7 +18,6 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
 import org.apache.logging.log4j.Logger;
 
@@ -27,7 +25,6 @@ import javax.annotation.Nullable;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -40,48 +37,47 @@ public class PaperweightGetBlocks_Copy implements IChunkGet {
     private static final Logger LOGGER = LogManagerCompat.getLogger();
 
     private final Map<BlockVector3, FaweCompoundTag> tiles = new HashMap<>();
-    private final Set<FaweCompoundTag> entities = new HashSet<>();
+    private final Map<UUID, FaweCompoundTag> entities = new HashMap<>();
     private final char[][] blocks;
     private final int minHeight;
     private final int maxHeight;
     private final int chunkX;
     private final int chunkZ;
     final ServerLevel serverLevel;
-    final LevelChunk levelChunk;
     private Holder<Biome>[][] biomes = null;
 
-    protected PaperweightGetBlocks_Copy(LevelChunk levelChunk) {
-        this.levelChunk = levelChunk;
-        this.serverLevel = (ServerLevel) levelChunk.getLevel();
+    protected PaperweightGetBlocks_Copy(ServerLevel serverLevel, int chunkX, int chunkZ) {
+        this.serverLevel = serverLevel;
         this.minHeight = serverLevel.getMinY();
         this.maxHeight = serverLevel.getMaxY() - 1; // Minecraft max limit is exclusive.
         this.blocks = new char[getSectionCount()][];
-        this.chunkX = levelChunk.getPos().x();
-        this.chunkZ = levelChunk.getPos().z();
+        this.chunkX = chunkX;
+        this.chunkZ = chunkZ;
     }
 
+    /**
+     * Its data is only read when it is needed: nothing can change it any more once it is out of the world.
+     */
     protected void storeTile(BlockEntity blockEntity) {
-        LinValueOutput output = createOutput();
-        blockEntity.saveWithId(output);
         tiles.put(
                 BlockVector3.at(
                         blockEntity.getBlockPos().getX(),
                         blockEntity.getBlockPos().getY(),
                         blockEntity.getBlockPos().getZ()
                 ),
-                FaweCompoundTag.of(output::buildResult)
+                PaperweightGetBlocks.NMS_TO_TILE.apply(blockEntity)
         );
     }
 
     protected void storeEntity(Entity entity) {
         LinValueOutput output = createOutput();
         entity.save(output);
-        entities.add(FaweCompoundTag.of(output::buildResult));
+        entities.put(entity.getUUID(), FaweCompoundTag.of(output::buildResult));
     }
 
     @Override
     public Collection<FaweCompoundTag> entities() {
-        return this.entities;
+        return this.entities.values();
     }
 
     @Override
@@ -91,12 +87,7 @@ public class PaperweightGetBlocks_Copy implements IChunkGet {
 
     @Override
     public @Nullable FaweCompoundTag entity(final UUID uuid) {
-        for (FaweCompoundTag tag : entities) {
-            if (uuid.equals(NbtUtils.uuid(tag))) {
-                return tag;
-            }
-        }
-        return null;
+        return entities.get(uuid);
     }
 
     @Override
@@ -239,7 +230,7 @@ public class PaperweightGetBlocks_Copy implements IChunkGet {
 
     @Override
     public @Nullable FaweCompoundTag tile(final int x, final int y, final int z) {
-        return tiles.get(BlockVector3.at(x, y, z));
+        return tiles.get(BlockVector3.at((chunkX << 4) + (x & 15), y, (chunkZ << 4) + (z & 15)));
     }
 
     @Override
