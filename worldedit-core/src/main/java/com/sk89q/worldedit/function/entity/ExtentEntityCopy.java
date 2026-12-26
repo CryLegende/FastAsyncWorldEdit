@@ -188,7 +188,7 @@ public class ExtentEntityCopy implements EntityFunction {
             // Remove
             if (isRemoving() && success) {
                 //FAWE start
-                UUID uuid = entity.getState().getUUID();
+                UUID uuid = state.getUUID();
                 if (uuid != null) {
                     if (source != null) {
                         source.removeEntity(

@@ -21,6 +21,7 @@ package com.sk89q.worldedit.function.operation;
 
 import com.fastasyncworldedit.core.configuration.Caption;
 import com.fastasyncworldedit.core.configuration.Settings;
+import com.fastasyncworldedit.core.entity.PrefetchedEntity;
 import com.fastasyncworldedit.core.extent.BlockTranslateExtent;
 import com.fastasyncworldedit.core.extent.OncePerChunkExtent;
 import com.fastasyncworldedit.core.extent.PositionTransformExtent;
@@ -40,7 +41,6 @@ import com.fastasyncworldedit.core.util.ExtentTraverser;
 import com.fastasyncworldedit.core.util.MaskTraverser;
 import com.fastasyncworldedit.core.util.ProcessorTraverser;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Lists;
 import com.sk89q.worldedit.WorldEditException;
 import com.sk89q.worldedit.entity.Entity;
 import com.sk89q.worldedit.entity.metadata.EntityProperties;
@@ -428,10 +428,14 @@ public class ForwardExtentCopy implements Operation {
 
         Collection<Entity> entities = copyingEntities ? getEntities(source, region) : Collections.emptySet();
 
+        List<Entity> prefetched = null;
         for (int i = 0; i < repetitions; i++) {
             Operations.completeBlindly(blockCopy);
 
             if (!entities.isEmpty()) {
+                if (prefetched == null) {
+                    prefetched = entities.stream().<Entity>map(PrefetchedEntity::new).toList();
+                }
                 ExtentEntityCopy entityCopy = new ExtentEntityCopy(
                         source,
                         from.toVector3(),
@@ -440,12 +444,7 @@ public class ForwardExtentCopy implements Operation {
                         currentTransform
                 );
                 entityCopy.setRemoving(removingEntities);
-                List<? extends Entity> entities2 = Lists.newArrayList(source.getEntities(region));
-                entities2.removeIf(entity -> {
-                    EntityProperties properties = entity.getFacet(EntityProperties.class);
-                    return properties != null && !properties.isPasteable();
-                });
-                EntityVisitor entityVisitor = new EntityVisitor(entities.iterator(), entityCopy);
+                EntityVisitor entityVisitor = new EntityVisitor(prefetched.iterator(), entityCopy);
                 Operations.completeBlindly(entityVisitor);
                 affectedEntities += entityVisitor.getAffected();
             }

@@ -125,8 +125,13 @@ public interface IChunkExtent<T extends IChunk> extends Extent {
 
     @Override
     default Entity createEntity(Location location, BaseEntity entity, UUID uuid) {
+        LinCompoundTag nbt = entity.getNbt();
+        if (nbt == null) {
+            // Removed from the world since it was found there
+            return null;
+        }
         final IChunk chunk = getOrCreateChunk(location.getBlockX() >> 4, location.getBlockZ() >> 4);
-        Map<String, LinTag<?>> map = new HashMap<>(entity.getNbt().value()); //do not modify original entity data
+        Map<String, LinTag<?>> map = new HashMap<>(nbt.value()); //do not modify original entity data
         map.put("Id", LinStringTag.of(entity.getType().getName()));
 
         //Set pos
