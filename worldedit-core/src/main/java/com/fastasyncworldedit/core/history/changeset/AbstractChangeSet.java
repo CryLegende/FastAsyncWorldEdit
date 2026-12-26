@@ -60,7 +60,10 @@ public abstract class AbstractChangeSet implements ChangeSet, IBatchProcessor {
 
     private static final Logger LOGGER = LogManagerCompat.getLogger();
 
+    private static final int TICKS_BEFORE_CLOSING = 100;
+
     private final World world;
+    private final AtomicInteger writeTasks = new AtomicInteger();
     private final AtomicInteger lastException = new AtomicInteger();
     private final Semaphore workerSemaphore = new Semaphore(1, false);
     private final ConcurrentLinkedQueue<Runnable> queue = new ConcurrentLinkedQueue<>();
@@ -85,6 +88,18 @@ public abstract class AbstractChangeSet implements ChangeSet, IBatchProcessor {
                 LOGGER.catching(e);
             }
         });
+    }
+
+    /**
+     * Close this in a while, unless more is written to it until then: an edit may go on after its queue was flushed.
+     */
+    public void closeLater() {
+        int tasks = writeTasks.get();
+        TaskManager.taskManager().laterAsync(() -> {
+            if (writeTasks.get() == tasks) {
+                closeAsync();
+            }
+        }, TICKS_BEFORE_CLOSING);
     }
 
     @Override
@@ -190,8 +205,11 @@ public abstract class AbstractChangeSet implements ChangeSet, IBatchProcessor {
                             if (from == BlockTypesCache.ReservedIDs.__RESERVED__) {
                                 from = BlockTypesCache.ReservedIDs.AIR;
                             }
-                            final int combinedFrom = from;
-                            add(xx, yy, zz, combinedFrom, combinedTo);
+                            // A block set to what it already was is no change: undoing it would bring back a block that a player
+                            // took from there in the meantime
+                            if (from != combinedTo) {
+                                add(xx, yy, zz, from, combinedTo);
+                            }
                         }
                     }
                 }
@@ -412,10 +430,12 @@ public abstract class AbstractChangeSet implements ChangeSet, IBatchProcessor {
     }
 
     public Future<?> addWriteTask(Runnable writeTask) {
-        return addWriteTask(writeTask, Fawe.isMainThread());
+        // Not even by the main thread at once: closing this waits for all of them
+        return addWriteTask(writeTask, false);
     }
 
     public Future<?> addWriteTask(final Runnable writeTask, final boolean completeNow) {
+        writeTasks.incrementAndGet();
         Runnable wrappedTask = () -> {
             try {
                 writeTask.run();
@@ -423,7 +443,7 @@ public abstract class AbstractChangeSet implements ChangeSet, IBatchProcessor {
                 if (completeNow) {
                     throw t;
                 } else {
-                    int hash = t.getMessage().hashCode();
+                    int hash = Objects.hashCode(t.getMessage());
                     if (lastException.getAndSet(hash) != hash) {
                         LOGGER.catching(t);
                     }
@@ -436,8 +456,11 @@ public abstract class AbstractChangeSet implements ChangeSet, IBatchProcessor {
         } else {
             CompletableFuture<?> task = new CompletableFuture<>();
             queue.add(() -> {
-                wrappedTask.run();
-                task.complete(null);
+                try {
+                    wrappedTask.run();
+                } finally {
+                    task.complete(null);
+                }
             });
             // make sure changes are processed
             triggerWorker();
@@ -454,27 +477,26 @@ public abstract class AbstractChangeSet implements ChangeSet, IBatchProcessor {
     }
 
     private void drainQueue(boolean ignoreRunningState) {
-        if (!workerSemaphore.tryAcquire()) {
-            if (ignoreRunningState) {
-                // ignoreRunningState means we want to block
-                // even if another thread is already draining
-                try {
-                    workerSemaphore.acquire();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+        do {
+            if (!workerSemaphore.tryAcquire()) {
+                if (ignoreRunningState) {
+                    // ignoreRunningState means we want to block
+                    // even if another thread is already draining. Going on without the permit would mix up what both write
+                    workerSemaphore.acquireUninterruptibly();
+                } else {
+                    return; // another thread is draining the queue already, ignore
                 }
-            } else {
-                return; // another thread is draining the queue already, ignore
             }
-        }
-        try {
-            Runnable next;
-            while ((next = queue.poll()) != null) { // process all tasks in the queue
-                next.run();
+            try {
+                Runnable next;
+                while ((next = queue.poll()) != null) { // process all tasks in the queue
+                    next.run();
+                }
+            } finally {
+                workerSemaphore.release();
             }
-        } finally {
-            workerSemaphore.release();
-        }
+            // Whoever adds a task between the last poll and the release sees a worker, and leaves the task to it
+        } while (!queue.isEmpty());
     }
 
 }

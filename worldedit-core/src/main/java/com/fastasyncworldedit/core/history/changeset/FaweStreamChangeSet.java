@@ -18,31 +18,44 @@ import com.sk89q.jnbt.NBTInputStream;
 import com.sk89q.jnbt.NBTOutputStream;
 import com.sk89q.worldedit.extent.inventory.BlockBag;
 import com.sk89q.worldedit.history.change.Change;
+import com.sk89q.worldedit.internal.util.LogManagerCompat;
 import com.sk89q.worldedit.regions.Region;
 import com.sk89q.worldedit.world.World;
 import com.sk89q.worldedit.world.biome.BiomeType;
 import com.sk89q.worldedit.world.block.BlockTypes;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongSet;
+import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.ByteArrayInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Queue;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.Exchanger;
 import java.util.function.BiConsumer;
+import java.util.stream.Collectors;
 
 /**
  * FAWE stream ChangeSet offering support for extended-height worlds
  */
 public abstract class FaweStreamChangeSet extends AbstractChangeSet {
+
+    private static final Logger LOGGER = LogManagerCompat.getLogger();
 
     public static final int HEADER_SIZE = 9;
     private static final int VERSION = 2;
@@ -284,6 +297,23 @@ public abstract class FaweStreamChangeSet extends AbstractChangeSet {
         int z = ((is.read() << 24) + (is.read() << 16) + (is.read() << 8) + is.read());
         setOrigin(x, z);
         setupStreamDelegates(mode);
+    }
+
+    /**
+     * Go on after the changes a block stream already holds: each is written relative to the one before.
+     *
+     * @param held what the stream holds, header included
+     */
+    protected void resumeAfter(byte[] held) throws IOException {
+        FaweInputStream is = new FaweInputStream(new ByteArrayInputStream(held));
+        readHeader(is);
+        MutableBlockChange change = new MutableBlockChange(0, 0, 0, BlockTypes.AIR.getInternalId());
+        while (is.available() > 0) {
+            posDel.readX(is);
+            posDel.readY(is);
+            posDel.readZ(is);
+            idDel.readCombined(is, change, false);
+        }
     }
 
     public FaweOutputStream getCompressedOS(OutputStream os) throws IOException {
@@ -549,14 +579,31 @@ public abstract class FaweStreamChangeSet extends AbstractChangeSet {
 
     @Override
     public Iterator<Change> getIterator(BlockBag blockBag, int mode, boolean redo) {
-        if (blockBag != null && mode > 0) {
-            try {
-                return (Iterator<Change>) (Iterator<?>) getFullBlockIterator(blockBag, mode, redo);
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
+        final Queue<ChangePopulator<?>> populators;
+        try {
+            populators = populators(blockBag, mode, redo);
+        } catch (IOException e) {
+            throw new RuntimeException(e);
         }
-        return getIterator(redo);
+        return new Iterator<>() {
+            private Change last;
+            private Change next;
+
+            @Override
+            public boolean hasNext() {
+                return next != null || (next = nextChange(last, populators)) != null;
+            }
+
+            @Override
+            public Change next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException("End of iterator");
+                }
+                last = next;
+                next = null;
+                return last;
+            }
+        };
     }
 
     public Iterator<MutableFullBlockChange> getFullBlockIterator(BlockBag blockBag, int inventory, final boolean dir) throws
@@ -718,25 +765,7 @@ public abstract class FaweStreamChangeSet extends AbstractChangeSet {
     }
 
     private ChangeExchangeCoordinator coordinatedChanges(final BlockBag blockBag, final int mode, boolean dir) throws IOException {
-        close();
-        var tileCreate = tileChangePopulator(getTileCreateIS(), true);
-        var tileRemove = tileChangePopulator(getTileRemoveIS(), false);
-
-        var entityCreate = entityChangePopulator(getEntityCreateIS(), true);
-        var entityRemove = entityChangePopulator(getEntityRemoveIS(), false);
-
-        var blockChange = blockBag != null && mode > 0 ? fullBlockChangePopulator(blockBag, mode, dir) : blockChangePopulator(dir);
-
-        var biomeChange = biomeChangePopulator(dir);
-
-        Queue<ChangePopulator<?>> populators = new ArrayDeque<>(List.of(
-                tileCreate,
-                tileRemove,
-                entityCreate,
-                entityRemove,
-                blockChange,
-                biomeChange
-        ));
+        Queue<ChangePopulator<?>> populators = populators(blockBag, mode, dir);
         BiConsumer<Exchanger<Change[]>, Change[]> task = (exchanger, array) -> {
             while (fillArray(array, populators)) {
                 try {
@@ -749,94 +778,177 @@ public abstract class FaweStreamChangeSet extends AbstractChangeSet {
         return new ChangeExchangeCoordinator(task);
     }
 
+    /**
+     * The changes to undo or redo, in the order they have to be applied. Entities come last: placed before the blocks around them, they
+     * would be taken for entities these blocks bury.
+     */
+    private Queue<ChangePopulator<?>> populators(final BlockBag blockBag, final int mode, boolean dir) throws IOException {
+        close();
+        var blockChange = blockBag != null && mode > 0 ? fullBlockChangePopulator(blockBag, mode, dir) : blockChangePopulator(dir);
+        List<CompoundTag> entitiesCreated = readTags(getEntityCreateIS());
+        List<CompoundTag> entitiesRemoved = readTags(getEntityRemoveIS());
+        if (!entitiesCreated.isEmpty() && !entitiesRemoved.isEmpty()) {
+            // An entity this edit both created and removed was there neither before nor after it
+            Set<UUID> passing = entitiesCreated.stream().map(CompoundTag::getUUID).collect(Collectors.toSet());
+            passing.retainAll(entitiesRemoved.stream().map(CompoundTag::getUUID).collect(Collectors.toSet()));
+            entitiesCreated.removeIf(tag -> passing.contains(tag.getUUID()));
+            entitiesRemoved.removeIf(tag -> passing.contains(tag.getUUID()));
+        }
+        return new ArrayDeque<>(List.of(
+                new BlockAndTilePopulator(blockChange, readTags(dir ? getTileCreateIS() : getTileRemoveIS()), dir),
+                biomeChangePopulator(dir),
+                entityChangePopulator(entitiesCreated, true),
+                entityChangePopulator(entitiesRemoved, false)
+        ));
+    }
+
+    private static List<CompoundTag> readTags(@Nullable NBTInputStream stream) {
+        List<CompoundTag> tags = new ArrayList<>();
+        if (stream != null) {
+            try (stream) {
+                while (true) {
+                    tags.add((CompoundTag) stream.readTag());
+                }
+            } catch (EOFException ignored) {
+            } catch (IOException | RuntimeException e) {
+                LOGGER.error("Part of this history cannot be read", e);
+            }
+        }
+        return tags;
+    }
+
+    /**
+     * {@return the next change, or null at the end}
+     *
+     * @param reuse a change that is no longer needed, to write the next one to
+     */
+    @Nullable
+    private static Change nextChange(@Nullable Change reuse, Queue<ChangePopulator<?>> populators) {
+        for (ChangePopulator<?> populator; (populator = populators.peek()) != null; populators.remove()) {
+            Change change = populator.updateOrCreate(reuse);
+            if (change != null) {
+                return change;
+            }
+        }
+        return null;
+    }
+
     private boolean fillArray(Change[] changes, Queue<ChangePopulator<?>> populators) {
-        ChangePopulator<?> populator = populators.peek();
-        if (populator == null) {
+        if (populators.isEmpty()) {
             return false;
         }
         for (int i = 0; i < changes.length; i++) {
-            Change change = changes[i];
-            do {
-                change = populator.updateOrCreate(change);
-                if (change == null) {
-                    populators.remove();
-                    populator = populators.peek();
-                    if (populator == null) {
-                        changes[i] = null; // mark end
-                        return true; // still needs to consume the elements of the current round
-                    }
-                } else {
-                    break;
-                }
-            } while (true);
-            changes[i] = change;
+            if ((changes[i] = nextChange(changes[i], populators)) == null) {
+                return true; // the end is marked, but the elements of the current round still need to be consumed
+            }
         }
         return true;
     }
 
-    private static abstract class CompoundTagPopulator<C extends Change> implements ChangePopulator<C> {
-        private final NBTInputStream inputStream;
+    private static long positionKey(int x, int y, int z) {
+        return (x & 0x3FFFFFFL) << 38 | (z & 0x3FFFFFFL) << 12 | y & 0xFFFL;
+    }
 
-        private CompoundTagPopulator(final NBTInputStream stream) {
-            inputStream = stream;
+    /**
+     * The block changes, each followed by the tile entity that belongs to it. Both then reach the chunk before it is placed, however
+     * many chunks the edit has: a chest is never placed without its content, which would be lost.
+     * <p>
+     * An edit may have changed a position several times, if it came back to a chunk after placing it. Undoing it restores what was there
+     * before the first of these changes, so only that one counts.
+     */
+    private static final class BlockAndTilePopulator implements ChangePopulator<Change> {
+
+        private final ChangePopulator<? extends Change> blocks;
+        private final Long2ObjectLinkedOpenHashMap<CompoundTag> tiles = new Long2ObjectLinkedOpenHashMap<>();
+        private final Long2ObjectOpenHashMap<long[]> undone = new Long2ObjectOpenHashMap<>();
+        private final boolean redo;
+        private CompoundTag tileOfLastBlock;
+
+        private BlockAndTilePopulator(ChangePopulator<? extends Change> blocks, List<CompoundTag> tiles, boolean redo) {
+            this.blocks = blocks;
+            this.redo = redo;
+            for (CompoundTag tag : tiles) {
+                long key = positionKey(tag.getInt("x"), tag.getInt("y"), tag.getInt("z"));
+                if (redo) {
+                    this.tiles.put(key, tag);
+                } else {
+                    this.tiles.putIfAbsent(key, tag);
+                }
+            }
+        }
+
+        @Nullable
+        @Override
+        public Change updateOrCreate(@Nullable final Change change) {
+            if (tileOfLastBlock != null) {
+                CompoundTag tag = tileOfLastBlock;
+                tileOfLastBlock = null;
+                return tileChange(change, tag);
+            }
+            Change block = change;
+            while ((block = blocks.updateOrCreate(block)) != null) {
+                int x;
+                int y;
+                int z;
+                if (block instanceof MutableBlockChange simple) {
+                    x = simple.x;
+                    y = simple.y;
+                    z = simple.z;
+                } else {
+                    MutableFullBlockChange full = (MutableFullBlockChange) block;
+                    x = full.x;
+                    y = full.y;
+                    z = full.z;
+                }
+                if (redo || isFirst(x, y, z)) {
+                    if (!tiles.isEmpty()) {
+                        tileOfLastBlock = tiles.remove(positionKey(x, y, z));
+                    }
+                    return block;
+                }
+            }
+            // Only their data changed, not the blocks
+            return tiles.isEmpty() ? null : tileChange(change, tiles.removeFirst());
+        }
+
+        private boolean isFirst(int x, int y, int z) {
+            long[] section = undone.computeIfAbsent(positionKey(x >> 4, y >> 4, z >> 4), k -> new long[64]);
+            int index = (y & 15) << 8 | (z & 15) << 4 | x & 15;
+            long bit = 1L << index;
+            boolean first = (section[index >> 6] & bit) == 0;
+            section[index >> 6] |= bit;
+            return first;
+        }
+
+        private MutableTileChange tileChange(@Nullable Change reuse, CompoundTag tag) {
+            if (reuse instanceof MutableTileChange change) {
+                change.tag = tag;
+                change.create = redo;
+                return change;
+            }
+            return new MutableTileChange(tag, redo);
         }
 
         @Override
-        public @Nullable C populate(final @NotNull C change) {
-            try {
-                write(change, (CompoundTag) inputStream.readTag());
-                return change;
-            } catch (Exception ignored) {
-            }
-            try {
-                inputStream.close();
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
-            return null;
+        public @NotNull Change create() {
+            throw new UnsupportedOperationException();
         }
 
-        protected abstract void write(C change, CompoundTag tag);
+        @Override
+        public @Nullable Change populate(@NotNull final Change change) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean accepts(final Change change) {
+            return change instanceof MutableTileChange || blocks.accepts(change);
+        }
+
     }
 
-    private ChangePopulator<MutableTileChange> tileChangePopulator(NBTInputStream is, boolean create) {
-        if (is == null) {
-            return ChangePopulator.empty();
-        }
-        class Populator extends CompoundTagPopulator<MutableTileChange> {
-
-            private Populator() {
-                super(is);
-            }
-
-            @Override
-            public @NotNull MutableTileChange create() {
-                return new MutableTileChange(null, create);
-            }
-
-            @Override
-            protected void write(final MutableTileChange change, final CompoundTag tag) {
-                change.tag = tag;
-                change.create = create;
-            }
-
-            @Override
-            public boolean accepts(final Change change) {
-                return change instanceof MutableTileChange;
-            }
-
-        }
-        return new Populator();
-    }
-    private ChangePopulator<MutableEntityChange> entityChangePopulator(NBTInputStream is, boolean create) {
-        if (is == null) {
-            return ChangePopulator.empty();
-        }
-        class Populator extends CompoundTagPopulator<MutableEntityChange> {
-
-            private Populator() {
-                super(is);
-            }
+    private static ChangePopulator<MutableEntityChange> entityChangePopulator(List<CompoundTag> tags, boolean create) {
+        Iterator<CompoundTag> iterator = tags.iterator();
+        return new ChangePopulator<>() {
 
             @Override
             public @NotNull MutableEntityChange create() {
@@ -844,9 +956,13 @@ public abstract class FaweStreamChangeSet extends AbstractChangeSet {
             }
 
             @Override
-            protected void write(final MutableEntityChange change, final CompoundTag tag) {
-                change.tag = tag;
+            public @Nullable MutableEntityChange populate(@NotNull final MutableEntityChange change) {
+                if (!iterator.hasNext()) {
+                    return null;
+                }
+                change.tag = iterator.next();
                 change.create = create;
+                return change;
             }
 
             @Override
@@ -854,8 +970,7 @@ public abstract class FaweStreamChangeSet extends AbstractChangeSet {
                 return change instanceof MutableEntityChange;
             }
 
-        }
-        return new Populator();
+        };
     }
 
     private ChangePopulator<MutableFullBlockChange> fullBlockChangePopulator(BlockBag blockBag, int mode, boolean dir) throws
@@ -949,6 +1064,8 @@ public abstract class FaweStreamChangeSet extends AbstractChangeSet {
         }
         class Populator implements ChangePopulator<MutableBiomeChange> {
 
+            private final LongSet undone = new LongOpenHashSet();
+
             @Override
             public @NotNull MutableBiomeChange create() {
                 return new MutableBiomeChange();
@@ -957,15 +1074,17 @@ public abstract class FaweStreamChangeSet extends AbstractChangeSet {
             @Override
             public @Nullable MutableBiomeChange populate(@NotNull final MutableBiomeChange change) {
                 try {
-                    int int1 = is.read();
-                    if (int1 != -1) {
+                    int int1;
+                    while ((int1 = is.read()) != -1) {
                         int x = ((int1 << 24) + (is.read() << 16) + (is.read() << 8) + is.read()) << 2;
                         int z = ((is.read() << 24) + (is.read() << 16) + (is.read() << 8) + is.read()) << 2;
                         int y = (is.read() - 128) << 2;
                         int from = is.readVarInt();
                         int to = is.readVarInt();
-                        change.setBiome(x, y, z, from, to);
-                        return change;
+                        if (dir || undone.add(positionKey(x, y, z))) {
+                            change.setBiome(x, y, z, from, to);
+                            return change;
+                        }
                     }
                 } catch (EOFException ignored) {
                 } catch (Exception e) {
@@ -990,57 +1109,7 @@ public abstract class FaweStreamChangeSet extends AbstractChangeSet {
 
     @Override
     public Iterator<Change> getIterator(final boolean dir) {
-        try {
-            close();
-            final Iterator<MutableTileChange> tileCreate = getTileIterator(getTileCreateIS(), true);
-            final Iterator<MutableTileChange> tileRemove = getTileIterator(getTileRemoveIS(), false);
-
-            final Iterator<MutableEntityChange> entityCreate = getEntityIterator(getEntityCreateIS(), true);
-            final Iterator<MutableEntityChange> entityRemove = getEntityIterator(getEntityRemoveIS(), false);
-
-            final Iterator<MutableBlockChange> blockChange = getBlockIterator(dir);
-
-            final Iterator<MutableBiomeChange> biomeChange = getBiomeIterator(dir);
-
-            return new Iterator<>() {
-                final Iterator<Change>[] iterators = new Iterator[]{tileCreate, tileRemove, entityCreate, entityRemove, blockChange, biomeChange};
-                int i = 0;
-                Iterator<Change> current = iterators[0];
-
-                @Override
-                public boolean hasNext() {
-                    if (current.hasNext()) {
-                        return true;
-                    } else if (i >= iterators.length - 1) {
-                        return false;
-                    } else {
-                        current = iterators[++i];
-                    }
-                    return hasNext();
-                }
-
-                @Override
-                public void remove() {
-                    current.remove();
-                }
-
-                @Override
-                public Change next() {
-                    try {
-                        return current.next();
-                    } catch (Throwable ignored) {
-                        if (i >= iterators.length - 1) {
-                            throw new NoSuchElementException("End of iterator");
-                        }
-                        current = iterators[++i];
-                        return next();
-                    }
-                }
-            };
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-        return Collections.emptyIterator();
+        return getIterator(null, 0, dir);
     }
 
     @Override

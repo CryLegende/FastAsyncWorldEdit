@@ -11,6 +11,7 @@ import com.sk89q.jnbt.NBTInputStream;
 import com.sk89q.jnbt.NBTOutputStream;
 import com.sk89q.worldedit.world.World;
 
+import javax.annotation.Nullable;
 import java.io.IOException;
 
 /**
@@ -148,11 +149,37 @@ public class MemoryOptimizedHistory extends FaweStreamChangeSet {
             return idsStreamZip;
         }
         synchronized (this) {
-            setOrigin(x, z);
+            byte[] held = read(ids);
             idsStream = new FastByteArrayOutputStream(Settings.settings().HISTORY.BUFFER_SIZE);
-            idsStreamZip = getCompressedOS(idsStream);
-            writeHeader(idsStreamZip, x, y, z);
+            idsStreamZip = open(idsStream, held);
+            if (held == null) {
+                writeHeader(idsStreamZip, x, y, z);
+            } else {
+                resumeAfter(held);
+            }
             return idsStreamZip;
+        }
+    }
+
+    /**
+     * {@return a stream that goes on after what an earlier one held} An edit may go on after its queue was flushed.
+     */
+    private FaweOutputStream open(FastByteArrayOutputStream stream, @Nullable byte[] held) throws IOException {
+        FaweOutputStream os = getCompressedOS(stream);
+        if (held != null) {
+            os.write(held);
+        }
+        closed = false;
+        return os;
+    }
+
+    @Nullable
+    private static byte[] read(@Nullable byte[][] compressed) throws IOException {
+        if (compressed == null) {
+            return null;
+        }
+        try (FaweInputStream is = MainUtil.getCompressedIS(new FastByteArraysInputStream(compressed))) {
+            return is.readAllBytes();
         }
     }
 
@@ -171,7 +198,7 @@ public class MemoryOptimizedHistory extends FaweStreamChangeSet {
         }
         synchronized (this) {
             biomeStream = new FastByteArrayOutputStream(Settings.settings().HISTORY.BUFFER_SIZE);
-            biomeStreamZip = getCompressedOS(biomeStream);
+            biomeStreamZip = open(biomeStream, read(biomes));
             return biomeStreamZip;
         }
     }
@@ -192,7 +219,7 @@ public class MemoryOptimizedHistory extends FaweStreamChangeSet {
             return entCStreamZip;
         }
         entCStream = new FastByteArrayOutputStream(Settings.settings().HISTORY.BUFFER_SIZE);
-        return entCStreamZip = new NBTOutputStream(getCompressedOS(entCStream));
+        return entCStreamZip = new NBTOutputStream(open(entCStream, read(entC)));
     }
 
     @Override
@@ -201,7 +228,7 @@ public class MemoryOptimizedHistory extends FaweStreamChangeSet {
             return entRStreamZip;
         }
         entRStream = new FastByteArrayOutputStream(Settings.settings().HISTORY.BUFFER_SIZE);
-        return entRStreamZip = new NBTOutputStream(getCompressedOS(entRStream));
+        return entRStreamZip = new NBTOutputStream(open(entRStream, read(entR)));
     }
 
     @Override
@@ -210,7 +237,7 @@ public class MemoryOptimizedHistory extends FaweStreamChangeSet {
             return tileCStreamZip;
         }
         tileCStream = new FastByteArrayOutputStream(Settings.settings().HISTORY.BUFFER_SIZE);
-        return tileCStreamZip = new NBTOutputStream(getCompressedOS(tileCStream));
+        return tileCStreamZip = new NBTOutputStream(open(tileCStream, read(tileC)));
     }
 
     @Override
@@ -219,7 +246,7 @@ public class MemoryOptimizedHistory extends FaweStreamChangeSet {
             return tileRStreamZip;
         }
         tileRStream = new FastByteArrayOutputStream(Settings.settings().HISTORY.BUFFER_SIZE);
-        return tileRStreamZip = new NBTOutputStream(getCompressedOS(tileRStream));
+        return tileRStreamZip = new NBTOutputStream(open(tileRStream, read(tileR)));
     }
 
     @Override

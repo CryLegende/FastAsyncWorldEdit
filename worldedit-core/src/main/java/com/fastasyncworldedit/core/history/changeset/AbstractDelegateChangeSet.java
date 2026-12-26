@@ -42,6 +42,11 @@ public class AbstractDelegateChangeSet extends AbstractChangeSet {
     }
 
     @Override
+    public void closeLater() {
+        parent.closeLater();
+    }
+
+    @Override
     public void flush() {
         parent.flush();
     }

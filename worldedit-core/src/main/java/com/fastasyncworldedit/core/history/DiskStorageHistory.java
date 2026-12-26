@@ -20,6 +20,7 @@ import com.sk89q.worldedit.regions.Region;
 import com.sk89q.worldedit.world.World;
 import org.apache.logging.log4j.Logger;
 
+import javax.annotation.Nullable;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -305,11 +306,42 @@ public class DiskStorageHistory extends FaweStreamChangeSet {
             return osBD;
         }
         synchronized (this) {
-            bdFile.getParentFile().mkdirs();
-            bdFile.createNewFile();
-            osBD = getCompressedOS(new FileOutputStream(bdFile));
-            writeHeader(osBD, x, y, z);
+            byte[] held = read(bdFile);
+            osBD = open(bdFile, held);
+            if (held == null) {
+                writeHeader(osBD, x, y, z);
+            } else {
+                resumeAfter(held);
+            }
             return osBD;
+        }
+    }
+
+    private FaweOutputStream open(File file) throws IOException {
+        return open(file, read(file));
+    }
+
+    /**
+     * {@return a stream that goes on after what the file already held} An edit may go on after its queue was flushed.
+     */
+    private FaweOutputStream open(File file, @Nullable byte[] held) throws IOException {
+        file.getParentFile().mkdirs();
+        file.createNewFile();
+        FaweOutputStream os = getCompressedOS(new FileOutputStream(file));
+        if (held != null) {
+            os.write(held);
+        }
+        closed = false;
+        return os;
+    }
+
+    @Nullable
+    private static byte[] read(File file) throws IOException {
+        if (file.length() == 0) {
+            return null;
+        }
+        try (FaweInputStream is = MainUtil.getCompressedIS(new FileInputStream(file))) {
+            return is.readAllBytes();
         }
     }
 
@@ -319,9 +351,7 @@ public class DiskStorageHistory extends FaweStreamChangeSet {
             return osBIO;
         }
         synchronized (this) {
-            bioFile.getParentFile().mkdirs();
-            bioFile.createNewFile();
-            osBIO = getCompressedOS(new FileOutputStream(bioFile));
+            osBIO = open(bioFile);
             return osBIO;
         }
     }
@@ -331,9 +361,7 @@ public class DiskStorageHistory extends FaweStreamChangeSet {
         if (osENTCT != null) {
             return osENTCT;
         }
-        enttFile.getParentFile().mkdirs();
-        enttFile.createNewFile();
-        osENTCT = new NBTOutputStream(getCompressedOS(new FileOutputStream(enttFile)));
+        osENTCT = new NBTOutputStream(open(enttFile));
         return osENTCT;
     }
 
@@ -342,9 +370,7 @@ public class DiskStorageHistory extends FaweStreamChangeSet {
         if (osENTCF != null) {
             return osENTCF;
         }
-        entfFile.getParentFile().mkdirs();
-        entfFile.createNewFile();
-        osENTCF = new NBTOutputStream(getCompressedOS(new FileOutputStream(entfFile)));
+        osENTCF = new NBTOutputStream(open(entfFile));
         return osENTCF;
     }
 
@@ -353,9 +379,7 @@ public class DiskStorageHistory extends FaweStreamChangeSet {
         if (osNBTT != null) {
             return osNBTT;
         }
-        nbttFile.getParentFile().mkdirs();
-        nbttFile.createNewFile();
-        osNBTT = new NBTOutputStream(getCompressedOS(new FileOutputStream(nbttFile)));
+        osNBTT = new NBTOutputStream(open(nbttFile));
         return osNBTT;
     }
 
@@ -364,9 +388,7 @@ public class DiskStorageHistory extends FaweStreamChangeSet {
         if (osNBTF != null) {
             return osNBTF;
         }
-        nbtfFile.getParentFile().mkdirs();
-        nbtfFile.createNewFile();
-        osNBTF = new NBTOutputStream(getCompressedOS(new FileOutputStream(nbtfFile)));
+        osNBTF = new NBTOutputStream(open(nbtfFile));
         return osNBTF;
     }
 
