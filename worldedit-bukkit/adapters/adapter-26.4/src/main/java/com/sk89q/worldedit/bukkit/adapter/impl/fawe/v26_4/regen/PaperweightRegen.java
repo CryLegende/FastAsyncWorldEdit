@@ -1,7 +1,6 @@
 package com.sk89q.worldedit.bukkit.adapter.impl.fawe.v26_4.regen;
 
 import com.fastasyncworldedit.bukkit.adapter.Regenerator;
-import com.fastasyncworldedit.bukkit.util.PaperSupport;
 import com.fastasyncworldedit.core.Fawe;
 import com.fastasyncworldedit.core.queue.IChunkCache;
 import com.fastasyncworldedit.core.queue.IChunkGet;
@@ -9,7 +8,6 @@ import com.fastasyncworldedit.core.queue.implementation.chunk.ChunkCache;
 import com.google.common.collect.ImmutableList;
 import com.sk89q.worldedit.bukkit.BukkitAdapter;
 import com.sk89q.worldedit.bukkit.WorldEditPlugin;
-import com.sk89q.worldedit.bukkit.adapter.Refraction;
 import com.sk89q.worldedit.extent.Extent;
 import com.sk89q.worldedit.regions.Region;
 import com.sk89q.worldedit.util.io.file.SafeFiles;
@@ -64,17 +62,11 @@ public class PaperweightRegen extends Regenerator {
             serverWorldsField = CraftServer.class.getDeclaredField("worlds");
             serverWorldsField.setAccessible(true);
 
-            Field tmpPaperConfigField;
-            try { //only present on paper
-                tmpPaperConfigField = Level.class.getDeclaredField("paperConfig");
-                tmpPaperConfigField.setAccessible(true);
-            } catch (Exception e) {
-                tmpPaperConfigField = null;
-            }
-            paperConfigField = tmpPaperConfigField;
+            paperConfigField = Level.class.getDeclaredField("paperConfig");
+            paperConfigField.setAccessible(true);
 
-            generatorSettingBaseSupplierField = NoiseBasedChunkGenerator.class.getDeclaredField(Refraction.pickName(
-                    "settings", "e"));
+            //TODO: Probably not needed anymore but can be cleaned up at a later date.
+            generatorSettingBaseSupplierField = NoiseBasedChunkGenerator.class.getDeclaredField("settings");
             generatorSettingBaseSupplierField.setAccessible(true);
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -115,10 +107,6 @@ public class PaperweightRegen extends Regenerator {
 
     @Override
     protected boolean initNewWorld() throws Exception {
-        if (!PaperSupport.isPaper()) {
-            throw new UnsupportedOperationException("Regen requires Paper");
-        }
-
         //world folder
         tempDir = java.nio.file.Files.createTempDirectory("FastAsyncWorldEditWorldGen");
 
@@ -206,9 +194,7 @@ public class PaperweightRegen extends Regenerator {
         }).get();
         freshWorld.noSave = true;
         removeWorldFromWorldsMap();
-        if (paperConfigField != null) {
-            paperConfigField.set(freshWorld, originalServerWorld.paperConfig());
-        }
+        paperConfigField.set(freshWorld, originalServerWorld.paperConfig());
         return true;
     }
 
