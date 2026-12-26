@@ -239,7 +239,11 @@ public class Fawe {
         FaweException.Type type = e.getType();
         switch (type) {
             case OTHER:
-                logger.catching(e);
+                // Often the same for every chunk
+                if (!faweExceptionReasonsUsed[type.ordinal()]) {
+                    faweExceptionReasonsUsed[type.ordinal()] = true;
+                    logger.catching(e);
+                }
                 throw e;
             case PLAYER_ONLY:
             case ACTOR_REQUIRED:
