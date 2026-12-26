@@ -1,5 +1,6 @@
 package com.fastasyncworldedit.core.queue.implementation.chunk;
 
+import com.fastasyncworldedit.core.Fawe;
 import com.fastasyncworldedit.core.extent.filter.block.ChunkFilterBlock;
 import com.fastasyncworldedit.core.extent.processor.EmptyBatchProcessor;
 import com.fastasyncworldedit.core.extent.processor.heightmap.HeightMapType;
@@ -1070,7 +1071,9 @@ public class ChunkHolder<T extends Future<T>> implements IQueueChunk<T> {
                     throw new IllegalStateException("Existing chunk not equal to expected");
                 }
             }
-            IChunkGet get = getOrCreateGet();
+            // A tick thread has its own, even if another thread went through this chunk before: the lock of the shared one may be held
+            // by an edit that waits for the main thread
+            IChunkGet get = Fawe.isTickThread() ? newWrappedGet() : getOrCreateGet();
             try {
                 get.lockCall();
                 trackExtent();

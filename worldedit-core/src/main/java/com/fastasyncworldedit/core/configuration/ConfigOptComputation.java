@@ -9,7 +9,7 @@ sealed abstract class ConfigOptComputation<R> permits
 
         @Override
         public Integer apply(Object val) {
-            return 100 * 2 / (Integer) val;
+            return Math.min(100, 100 * 2 / (Integer) val);
         }
 
     }

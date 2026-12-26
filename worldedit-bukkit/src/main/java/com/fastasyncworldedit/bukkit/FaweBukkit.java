@@ -108,6 +108,11 @@ public class FaweBukkit implements IFawe, Listener {
     }
 
     @Override
+    public boolean isTickThread() {
+        return Bukkit.isPrimaryThread();
+    }
+
+    @Override
     public synchronized ImageViewer getImageViewer(com.sk89q.worldedit.entity.Player player) {
         throw new UnsupportedOperationException("No longer supported.");
     }

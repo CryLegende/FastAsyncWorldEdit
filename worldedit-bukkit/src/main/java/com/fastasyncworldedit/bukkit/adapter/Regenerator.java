@@ -1,5 +1,6 @@
 package com.fastasyncworldedit.bukkit.adapter;
 
+import com.fastasyncworldedit.core.configuration.Settings;
 import com.fastasyncworldedit.core.queue.IChunk;
 import com.fastasyncworldedit.core.queue.IChunkCache;
 import com.fastasyncworldedit.core.queue.IChunkGet;
@@ -22,7 +23,6 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 
@@ -103,7 +103,7 @@ public abstract class Regenerator {
 
     private void copyToWorld() {
         createSource();
-        final long timeoutPerTick = TimeUnit.MILLISECONDS.toNanos(10);
+        final long timeoutPerTick = (long) (Settings.settings().QUEUE.MAIN_THREAD_MS * 1_000_000);
         int taskId = TaskManager.taskManager().repeat(() -> {
             final long startTime = System.nanoTime();
             runTasks(() -> System.nanoTime() - startTime < timeoutPerTick);

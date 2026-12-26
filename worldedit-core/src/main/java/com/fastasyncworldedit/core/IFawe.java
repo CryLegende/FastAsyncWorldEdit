@@ -50,6 +50,13 @@ public interface IFawe {
     QueueHandler getQueueHandler();
 
     /**
+     * {@return if the current thread is the main thread, or another thread ticking a world while the main thread waits for it}
+     */
+    default boolean isTickThread() {
+        return Fawe.isMainThread();
+    }
+
+    /**
      * Get the preloader instance and initialise if needed
      *
      * @param initialise if the preloader should be initialised if null

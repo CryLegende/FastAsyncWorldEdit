@@ -140,6 +140,13 @@ public interface IQueueExtent<T extends IChunk> extends Flushable, Trimable, ICh
     void flush();
 
     /**
+     * {@return how many chunks could not be edited since this was last asked}
+     */
+    default int takeFailedChunks() {
+        return 0;
+    }
+
+    /**
      * A filter block is used to iterate over blocks / positions. Essentially combines BlockVector3,
      * Extent and BlockState functions in a way that avoids lookups.
      */

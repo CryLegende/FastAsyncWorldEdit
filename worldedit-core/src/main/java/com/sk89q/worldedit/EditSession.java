@@ -52,6 +52,8 @@ import com.fastasyncworldedit.core.math.MutableBlockVector2;
 import com.fastasyncworldedit.core.math.MutableBlockVector3;
 import com.fastasyncworldedit.core.math.MutableVector3;
 import com.fastasyncworldedit.core.math.random.SimplexNoise;
+import com.fastasyncworldedit.core.queue.IQueueExtent;
+import com.fastasyncworldedit.core.queue.implementation.ParallelQueueExtent;
 import com.fastasyncworldedit.core.queue.implementation.preloader.Preloader;
 import com.fastasyncworldedit.core.util.ExtentTraverser;
 import com.fastasyncworldedit.core.util.MaskTraverser;
@@ -1273,7 +1275,7 @@ public class EditSession extends PassthroughExtent implements AutoCloseable {
      */
     @Override
     public void close() {
-        flushQueue();
+        flushQueue(true);
         dumpTracingInformation();
     }
 
@@ -1330,10 +1332,36 @@ public class EditSession extends PassthroughExtent implements AutoCloseable {
     //FAWE start
 
     /**
+     * Say so when part of the edit is missing: the count of affected blocks does not tell.
+     */
+    private void warnFailedChunks() {
+        ParallelQueueExtent parallel = new ExtentTraverser<>(getExtent()).findAndGet(ParallelQueueExtent.class);
+        IQueueExtent<?> single = parallel != null ? null : new ExtentTraverser<>(getExtent()).findAndGet(IQueueExtent.class);
+        int failed = parallel != null ? parallel.takeFailedChunks() : single != null ? single.takeFailedChunks() : 0;
+        if (failed > 0) {
+            LOGGER.error("{} chunks could not be edited in world {}, see above", failed, world == null ? null : world.getName());
+            if (actor != null) {
+                actor.print(Caption.of("fawe.error.chunks-failed", failed));
+            }
+        }
+    }
+
+    /**
      * Finish off the queue.
      */
     public void flushQueue() {
+        flushQueue(false);
+    }
+
+    private void flushQueue(boolean closing) {
+        if (Fawe.isTickThread() && !Fawe.isMainThread()) {
+            // This thread ticks a world, and the main thread waits for it. The blocks are placed by the main thread, so waiting for
+            // them here would freeze the server: they come right after, and what depends on them is done by another thread
+            TaskManager.taskManager().async(() -> flushQueue(closing));
+            return;
+        }
         Operations.completeBlindly(commit());
+        warnFailedChunks();
         // Check fails
         FaweLimit used = getLimitUsed();
         if (used.MAX_FAILS.get() > 0) {
@@ -1378,7 +1406,9 @@ public class EditSession extends PassthroughExtent implements AutoCloseable {
         }
         // Enqueue it
         if (getChangeSet() != null) {
-            if (Settings.settings().HISTORY.COMBINE_STAGES) {
+            if (!closing && getChangeSet() instanceof AbstractChangeSet changes) {
+                changes.closeLater();
+            } else if (Settings.settings().HISTORY.COMBINE_STAGES) {
                 ((AbstractChangeSet) getChangeSet()).closeAsync();
             } else {
                 try {

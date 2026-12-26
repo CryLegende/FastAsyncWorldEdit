@@ -517,6 +517,7 @@ public class Settings extends Config {
         public boolean COMBINE_STAGES = true;
         @Comment({
                 "Do not wait for a chunk's history to save before sending it",
+                " - History then has what the edit really replaced, even if a player changed a block in the meantime",
                 " - Undo/redo commands will wait until the history has been written to disk before executing",
                 " - Requires combine-stages = true"
         })
@@ -579,9 +580,18 @@ public class Settings extends Config {
         public static PROGRESS PROGRESS;
 
         @Comment({
-                "This should equal the number of processors you have",
+                "How many threads an edit may use, besides the main thread",
+                " - The server needs the other processors to run the game while an edit is running",
+                " - Defaults to a quarter of the processors, and at most 4"
         })
-        public int PARALLEL_THREADS = Math.max(1, Runtime.getRuntime().availableProcessors());
+        public int PARALLEL_THREADS = Math.clamp(Runtime.getRuntime().availableProcessors() / 4, 1, 4);
+
+        @Comment({
+                "How long the main thread may work for all edits together in one tick, in milliseconds (a tick lasts 50)",
+                " - A large edit takes more ticks, not longer ones. At least one chunk is placed each tick",
+                " - The blocks are prepared by other threads: the main thread only puts them in the world, in about 0.05ms per chunk"
+        })
+        public double MAIN_THREAD_MS = 1;
 
         @Comment({
                 "When doing edits that effect more than this many chunks:",
@@ -593,16 +603,14 @@ public class Settings extends Config {
                 " - It is recommended this option be at least 4x greater than parallel-threads"
 
         })
-        public int TARGET_SIZE = 8 * Runtime.getRuntime().availableProcessors();
+        public int TARGET_SIZE = 64;
 
         @Comment({
-                "Increase or decrease queue intensity (ms) [-50,50]:",
-                "    0 = balance of performance / stability",
-                "    -10 = Allocate 10ms less for chunk placement",
-                "Too high can cause lag spikes (you might be okay with this)",
-                "Too low will result in slow edits",
+                "How many blocks an edit has to change in a chunk for the whole chunk to be sent to the players who see it",
+                " - Up to this, only the changed blocks are sent: the game of a player takes 0.5ms for a thousand of them",
+                " - A whole chunk takes it less time, but it then has to draw all of the chunk again, and to download 5 times as much"
         })
-        public int EXTRA_TIME_MS = 0;
+        public int CHUNK_PACKET_BLOCKS = 3000;
 
         @Comment({
                 "Loading the right amount of chunks beforehand can speed up operations",
@@ -638,7 +646,7 @@ public class Settings extends Config {
                 " - Defaults to 100 * 2 / parallel-threads"
         })
         @ComputedFrom(node = "queue.parallel-threads", computer = ConfigOptComputation.THREAD_TARGET_SIZE_COMPUTATION.class)
-        public int THREAD_TARGET_SIZE_PERCENT = 100 * 2 / Runtime.getRuntime().availableProcessors();
+        public int THREAD_TARGET_SIZE_PERCENT = Math.min(100, 100 * 2 / PARALLEL_THREADS);
 
         public static class PROGRESS {
 
@@ -839,6 +847,7 @@ public class Settings extends Config {
 
         @Comment({
                 "If packet sending should be delayed until relight is finished",
+                " - Has no effect from 26.4 on: a whole chunk is always sent once its light is right, and changed blocks at once",
         })
         public boolean DELAY_PACKET_SENDING = true;
         public boolean ASYNC = true;

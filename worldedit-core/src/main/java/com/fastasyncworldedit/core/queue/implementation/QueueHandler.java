@@ -11,9 +11,7 @@ import com.fastasyncworldedit.core.queue.IQueueChunk;
 import com.fastasyncworldedit.core.queue.IQueueExtent;
 import com.fastasyncworldedit.core.queue.Trimable;
 import com.fastasyncworldedit.core.queue.implementation.chunk.ChunkCache;
-import com.fastasyncworldedit.core.util.MemUtil;
 import com.fastasyncworldedit.core.util.TaskManager;
-import com.fastasyncworldedit.core.util.collection.CleanableThreadLocal;
 import com.fastasyncworldedit.core.util.task.FaweForkJoinWorkerThreadFactory;
 import com.fastasyncworldedit.core.wrappers.WorldWrapper;
 import com.google.common.util.concurrent.Futures;
@@ -35,6 +33,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 /**
@@ -89,13 +88,6 @@ public abstract class QueueHandler implements Trimable, Runnable {
     private final ConcurrentLinkedQueue<FutureTask> syncWhenFree = new ConcurrentLinkedQueue<>();
 
     private final Map<World, WeakReference<IChunkCache<IChunkGet>>> chunkGetCache = new HashMap<>();
-    private final CleanableThreadLocal<IQueueExtent<IQueueChunk>> queuePool = new CleanableThreadLocal<>(QueueHandler.this::create);
-    /**
-     * Used to calculate elapsed time in milliseconds and ensure block placement doesn't lag the
-     * server
-     */
-    private long last;
-    private long allocate = 50;
 
     protected QueueHandler() {
         TaskManager.taskManager().repeat(this, 1);
@@ -111,21 +103,42 @@ public abstract class QueueHandler implements Trimable, Runnable {
         if (!Fawe.isMainThread()) {
             throw new IllegalStateException("Not main thread");
         }
-        if (!syncTasks.isEmpty()) {
-            long currentAllocate = getAllocate();
-
-            if (!MemUtil.isMemoryFree()) {
-                // TODO reduce mem usage
-                // FaweCache trim
-                // Preloader trim
+        // All edits share this time, whoever runs them: a large one takes more ticks, not a longer one. It never waits for more
+        // work, and does at least one task each tick, however slow that one is.
+        long start = System.nanoTime();
+        long allocated = (long) (Settings.settings().QUEUE.MAIN_THREAD_MS * 1_000_000);
+        do {
+            if (!runNextSyncTask()) {
+                return;
             }
+        } while (System.nanoTime() - start < allocated);
+    }
 
-            operate(syncTasks, last, currentAllocate);
-        } else if (!syncWhenFree.isEmpty()) {
-            operate(syncWhenFree, last, getAllocate());
-        } else {
-            // trim??
+    private boolean runNextSyncTask() {
+        FutureTask<?> task = syncTasks.poll();
+        if (task == null && (task = syncWhenFree.poll()) == null) {
+            return false;
         }
+        task.run();
+        return true;
+    }
+
+    /**
+     * Wait for a task. If this is the main thread, the task may itself be waiting for the main thread, as when a plugin closes there an
+     * edit it made on another thread: the tasks meant for the main thread then run in the meantime.
+     */
+    <T> T join(Future<T> task) throws ExecutionException, InterruptedException {
+        if (Fawe.isMainThread()) {
+            while (!task.isDone()) {
+                if (!runNextSyncTask()) {
+                    try {
+                        return task.get(1, TimeUnit.MILLISECONDS);
+                    } catch (TimeoutException ignored) {
+                    }
+                }
+            }
+        }
+        return task.get();
     }
 
     /**
@@ -136,47 +149,6 @@ public abstract class QueueHandler implements Trimable, Runnable {
      */
     public boolean isUnderutilized() {
         return blockingExecutor.getActiveCount() < blockingExecutor.getMaximumPoolSize();
-    }
-
-    private long getAllocate() {
-        long now = System.currentTimeMillis();
-        double targetTPS = 18 - Math.max(Settings.settings().QUEUE.EXTRA_TIME_MS * 0.05, 0);
-        long diff = 50 + this.last - (this.last = now);
-        long absDiff = Math.abs(diff);
-        if (diff == 0) {
-            allocate = Math.min(50, allocate + 1);
-        } else if (diff < 0) {
-            allocate = Math.max(5, allocate + diff);
-        } else if (!Fawe.instance().getTimer().isAbove(targetTPS)) {
-            allocate = Math.max(5, allocate - 1);
-        }
-        return allocate - absDiff;
-    }
-
-    private void operate(Queue<FutureTask> queue, long start, long currentAllocate) {
-        boolean wait = false;
-        do {
-            Runnable task = queue.poll();
-            if (task == null) {
-                if (wait) {
-                    synchronized (syncTasks) {
-                        try {
-                            queue.wait(1);
-                        } catch (InterruptedException e) {
-                            e.printStackTrace();
-                        }
-                    }
-                    task = queue.poll();
-                    wait = false;
-                } else {
-                    break;
-                }
-            }
-            if (task != null) {
-                task.run();
-                wait = true;
-            }
-        } while (System.currentTimeMillis() - start < currentAllocate);
     }
 
     /**
@@ -256,8 +228,8 @@ public abstract class QueueHandler implements Trimable, Runnable {
     }
 
     /**
-     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick as FAWE will only operate to
-     * maintain approx. 18 tps.
+     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick, as FAWE only works on the main
+     * thread for {@link Settings.QUEUE#MAIN_THREAD_MS} each tick.
      *
      * @param run Task to run
      * @param <T> Value type
@@ -268,8 +240,8 @@ public abstract class QueueHandler implements Trimable, Runnable {
     }
 
     /**
-     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick as FAWE will only operate to
-     * maintain approx. 18 tps.
+     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick, as FAWE only works on the main
+     * thread for {@link Settings.QUEUE#MAIN_THREAD_MS} each tick.
      *
      * @param call Task to run
      * @param <T>  Value type
@@ -280,8 +252,8 @@ public abstract class QueueHandler implements Trimable, Runnable {
     }
 
     /**
-     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick as FAWE will only operate to
-     * maintain approx. 18 tps.
+     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick, as FAWE only works on the main
+     * thread for {@link Settings.QUEUE#MAIN_THREAD_MS} each tick.
      *
      * @param supplier Task to run
      * @param <T>      Value type
@@ -292,8 +264,23 @@ public abstract class QueueHandler implements Trimable, Runnable {
     }
 
     /**
-     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick as FAWE will only operate to
-     * maintain approx. 18 tps. Takes lower priority than tasks submitted via any {@code QueueHandler#sync} method. Completed
+     * Submit a task to be run on the main thread after the tasks already waiting for it, even when called from the main thread. Lets
+     * a long task stop, and carry on once the main thread has time for it again.
+     *
+     * @param call Task to run
+     * @param <T>  Value type
+     * @return Future representing task
+     */
+    @ApiStatus.Internal
+    public <T> Future<T> syncLater(Callable<T> call) {
+        final FutureTask<T> result = new FutureTask<>(call);
+        syncTasks.add(result);
+        return result;
+    }
+
+    /**
+     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick, as FAWE only works on the main
+     * thread for {@link Settings.QUEUE#MAIN_THREAD_MS} each tick. Takes lower priority than tasks submitted via any {@code QueueHandler#sync} method. Completed
      * only if and when there is time left in a tick after completing all sync tasks submitted using the aforementioned methods.
      *
      * @param run   Task to run
@@ -306,8 +293,8 @@ public abstract class QueueHandler implements Trimable, Runnable {
     }
 
     /**
-     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick as FAWE will only operate to
-     * maintain approx. 18 tps. Takes lower priority than tasks submitted via any {@code QueueHandler#sync} method. Completed
+     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick, as FAWE only works on the main
+     * thread for {@link Settings.QUEUE#MAIN_THREAD_MS} each tick. Takes lower priority than tasks submitted via any {@code QueueHandler#sync} method. Completed
      * only if and when there is time left in a tick after completing all sync tasks submitted using the aforementioned methods.
      *
      * @param run Task to run
@@ -319,8 +306,8 @@ public abstract class QueueHandler implements Trimable, Runnable {
     }
 
     /**
-     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick as FAWE will only operate to
-     * maintain approx. 18 tps. Takes lower priority than tasks submitted via any {@code QueueHandler#sync} method. Completed
+     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick, as FAWE only works on the main
+     * thread for {@link Settings.QUEUE#MAIN_THREAD_MS} each tick. Takes lower priority than tasks submitted via any {@code QueueHandler#sync} method. Completed
      * only if and when there is time left in a tick after completing all sync tasks submitted using the aforementioned methods.
      *
      * @param call Task to run
@@ -332,8 +319,8 @@ public abstract class QueueHandler implements Trimable, Runnable {
     }
 
     /**
-     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick as FAWE will only operate to
-     * maintain approx. 18 tps. Takes lower priority than tasks submitted via any {@code QueueHandler#sync} method. Completed
+     * Submit a task to be run on the main thread. Does not guarantee to be run on the next tick, as FAWE only works on the main
+     * thread for {@link Settings.QUEUE#MAIN_THREAD_MS} each tick. Takes lower priority than tasks submitted via any {@code QueueHandler#sync} method. Completed
      * only if and when there is time left in a tick after completing all sync tasks submitted using the aforementioned methods.
      *
      * @param supplier Task to run
@@ -351,7 +338,6 @@ public abstract class QueueHandler implements Trimable, Runnable {
         }
         final FutureTask<T> result = new FutureTask<>(run, value);
         queue.add(result);
-        notifySync(queue);
         return result;
     }
 
@@ -362,7 +348,6 @@ public abstract class QueueHandler implements Trimable, Runnable {
         }
         final FutureTask<T> result = new FutureTask<>(run, null);
         queue.add(result);
-        notifySync(queue);
         return result;
     }
 
@@ -372,7 +357,6 @@ public abstract class QueueHandler implements Trimable, Runnable {
         }
         final FutureTask<T> result = new FutureTask<>(call);
         queue.add(result);
-        notifySync(queue);
         return result;
     }
 
@@ -382,14 +366,7 @@ public abstract class QueueHandler implements Trimable, Runnable {
         }
         final FutureTask<T> result = new FutureTask<>(call::get);
         queue.add(result);
-        notifySync(queue);
         return result;
-    }
-
-    private void notifySync(Object object) {
-        synchronized (object) {
-            object.notifyAll();
-        }
     }
 
     /**
@@ -438,18 +415,10 @@ public abstract class QueueHandler implements Trimable, Runnable {
     }
 
     /**
-     * Sets the current thread's {@link IQueueExtent} instance in the queue pool to null.
+     * @deprecated Does nothing, as {@link #getQueue(World)} never gives the same queue twice.
      */
+    @Deprecated
     public void unCache() {
-        queuePool.remove();
-    }
-
-    private IQueueExtent<IQueueChunk> pool() {
-        IQueueExtent<IQueueChunk> queue = queuePool.get();
-        if (queue == null) {
-            queuePool.set(queue = queuePool.init());
-        }
-        return queue;
     }
 
     /**
@@ -505,7 +474,8 @@ public abstract class QueueHandler implements Trimable, Runnable {
      * @return New queue for given world
      */
     public IQueueExtent<IQueueChunk> getQueue(World world, IBatchProcessor processor, IBatchProcessor postProcessor) {
-        final IQueueExtent<IQueueChunk> queue = pool();
+        // Never one a thread already had: an edit still running on this thread would lose its blocks and its history to this one
+        final IQueueExtent<IQueueChunk> queue = create();
         IChunkCache<IChunkGet> cacheGet = getOrCreateWorldCache(world);
         IChunkCache<IChunkSet> set = null; // TODO cache?
         queue.init(world, cacheGet, set);
@@ -534,7 +504,7 @@ public abstract class QueueHandler implements Trimable, Runnable {
                 final Map.Entry<World, WeakReference<IChunkCache<IChunkGet>>> entry = iter.next();
                 final WeakReference<IChunkCache<IChunkGet>> value = entry.getValue();
                 final IChunkCache<IChunkGet> cache = value.get();
-                if (cache.trim(aggressive)) {
+                if (cache == null || cache.trim(aggressive)) {
                     iter.remove();
                     continue;
                 }

@@ -1,5 +1,6 @@
 package com.fastasyncworldedit.core.queue.implementation;
 
+import com.fastasyncworldedit.core.Fawe;
 import com.fastasyncworldedit.core.FaweCache;
 import com.fastasyncworldedit.core.configuration.Settings;
 import com.fastasyncworldedit.core.extent.NullExtent;
@@ -48,6 +49,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class ParallelQueueExtent extends PassthroughExtent {
 
@@ -62,10 +64,12 @@ public class ParallelQueueExtent extends PassthroughExtent {
     private final boolean[] faweExceptionReasonsUsed = new boolean[FaweException.Type.values().length];
     private final boolean fastmode;
     private final SideEffectSet sideEffectSet;
+    private final AtomicInteger failedChunks = new AtomicInteger();
     private int changes;
 
     public ParallelQueueExtent(QueueHandler handler, World world, boolean fastmode, @Nullable SideEffectSet sideEffectSet) {
         super(handler.getQueue(world, new BatchProcessorHolder(), new BatchProcessorHolder()));
+        ((SingleThreadQueueExtent) super.getExtent()).setFailedChunks(failedChunks);
         this.world = world;
         this.handler = handler;
         this.processor = (BatchProcessorHolder) getExtent().getProcessor();
@@ -130,8 +134,16 @@ public class ParallelQueueExtent extends PassthroughExtent {
         queue.setFastMode(fastmode);
         queue.setSideEffectSet(sideEffectSet);
         queue.setFaweExceptionArray(faweExceptionReasonsUsed);
+        queue.setFailedChunks(failedChunks);
         queue.setTargetSize(Settings.settings().QUEUE.TARGET_SIZE * Settings.settings().QUEUE.THREAD_TARGET_SIZE_PERCENT / 100);
         return queue;
+    }
+
+    /**
+     * {@return how many chunks could not be edited since this was last asked}
+     */
+    public int takeFailedChunks() {
+        return failedChunks.getAndSet(0);
     }
 
     @Override
@@ -143,8 +155,9 @@ public class ParallelQueueExtent extends PassthroughExtent {
 
         // Get a pool, to operate on the chunks in parallel
         final int size = Math.min(chunks.size(), Settings.settings().QUEUE.PARALLEL_THREADS);
-        if (size <= 1) {
-            // if PQE is ever used with PARALLEL_THREADS = 1, or only one chunk is edited, just run sequentially
+        if (size <= 1 || Fawe.isTickThread()) {
+            // if PQE is ever used with PARALLEL_THREADS = 1, or only one chunk is edited, just run sequentially. The same on a tick
+            // thread: the others would wait for the main thread to place their chunks, and this one for them
             ChunkFilterBlock block = null;
             while (chunksIter.hasNext()) {
                 BlockVector2 pos = chunksIter.next();

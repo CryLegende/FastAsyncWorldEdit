@@ -212,6 +212,16 @@ public class Fawe {
     }
 
     /**
+     * Some servers tick their worlds, or regions of a world, on other threads while the main thread waits for them. Such a thread
+     * must never wait for something the main thread has yet to do: neither would ever wake up.
+     *
+     * @return true on the main thread, and on every thread the main thread may be waiting for
+     */
+    public static boolean isTickThread() {
+        return isMainThread() || instance.implementation.isTickThread();
+    }
+
+    /**
      * Non-api. Handles an input FAWE exception if not already handled, given the input boolean array.
      * Looks at the {@link FaweException.Type} and decides what to do (rethrows if we want to attempt to show the error to the
      * player, outputs to console where necessary).

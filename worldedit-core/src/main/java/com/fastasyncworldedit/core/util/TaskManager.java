@@ -321,7 +321,7 @@ public abstract class TaskManager {
      * - Usually wait time is around 25ms<br>
      */
     public <T> T syncWhenFree(@Nonnull final RunnableVal<T> function) {
-        if (Fawe.isMainThread()) {
+        if (Fawe.isTickThread()) {
             function.run();
             return function.value;
         }
@@ -338,7 +338,7 @@ public abstract class TaskManager {
      * - Usually wait time is around 25ms<br>
      */
     public <T> T syncWhenFree(@Nonnull final Supplier<T> supplier) {
-        if (Fawe.isMainThread()) {
+        if (Fawe.isTickThread()) {
             return supplier.get();
         }
         try {
@@ -361,9 +361,10 @@ public abstract class TaskManager {
      * Quickly run a task on the main thread, and wait for execution to finish.
      * - Useful if you need to access something from the Bukkit API from another thread<br>
      * - Usually wait time is around 25ms<br>
+     * - Runs at once on any thread the main thread may be waiting for, see {@link Fawe#isTickThread()}
      */
     public <T> T sync(final Supplier<T> function) {
-        if (Fawe.isMainThread()) {
+        if (Fawe.isTickThread()) {
             return function.get();
         }
         try {

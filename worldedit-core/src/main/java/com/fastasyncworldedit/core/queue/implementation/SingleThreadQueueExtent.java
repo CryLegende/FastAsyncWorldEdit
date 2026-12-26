@@ -15,6 +15,7 @@ import com.fastasyncworldedit.core.queue.IChunkSet;
 import com.fastasyncworldedit.core.queue.IQueueChunk;
 import com.fastasyncworldedit.core.queue.IQueueExtent;
 import com.fastasyncworldedit.core.queue.implementation.blocks.CharSetBlocks;
+import com.fastasyncworldedit.core.queue.implementation.chunk.ChunkCache;
 import com.fastasyncworldedit.core.queue.implementation.chunk.ChunkHolder;
 import com.fastasyncworldedit.core.queue.implementation.chunk.NullChunk;
 import com.fastasyncworldedit.core.util.MathMan;
@@ -32,10 +33,12 @@ import com.sk89q.worldedit.world.World;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import org.apache.logging.log4j.Logger;
 
+import javax.annotation.Nullable;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -60,6 +63,8 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
     private int maxY = 255;
     private IChunkCache<IChunkGet> cacheGet;
     private IChunkCache<IChunkSet> cacheSet;
+    @Nullable
+    private IChunkCache<IChunkGet> tickThreadGets;
     private boolean initialized;
     private Thread currentThread;
     // Last access pointers
@@ -70,6 +75,7 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
     private boolean[] faweExceptionReasonsUsed = new boolean[FaweException.Type.values().length];
     private int lastException = Integer.MIN_VALUE;
     private int exceptionCount = 0;
+    private AtomicInteger failedChunks = new AtomicInteger();
     private SideEffectSet sideEffectSet = SideEffectSet.defaults();
     private int targetSize = Settings.settings().QUEUE.TARGET_SIZE;
 
@@ -96,6 +102,14 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
 
     @Override
     public IChunkGet getCachedGet(int chunkX, int chunkZ) {
+        if (world != null && Fawe.isTickThread()) {
+            // The other edits share theirs, and one of their threads may hold its lock while it waits for a chunk to load: a tick
+            // thread, which has to load it, would then wait for that thread
+            if (tickThreadGets == null) {
+                tickThreadGets = new ChunkCache<>(world);
+            }
+            return processGet(tickThreadGets.get(chunkX, chunkZ));
+        }
         return processGet(cacheGet.get(chunkX, chunkZ));
     }
 
@@ -155,6 +169,18 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
     }
 
     /**
+     * Sets the count of the chunks that could not be edited, to share it between the queues of an edit.
+     */
+    void setFailedChunks(AtomicInteger failedChunks) {
+        this.failedChunks = failedChunks;
+    }
+
+    @Override
+    public int takeFailedChunks() {
+        return failedChunks.getAndSet(0);
+    }
+
+    /**
      * Resets the queue.
      */
     protected synchronized void reset() {
@@ -174,6 +200,8 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
         this.setProcessor(EmptyBatchProcessor.getInstance());
         this.setPostProcessor(EmptyBatchProcessor.getInstance());
         this.world = null;
+        this.tickThreadGets = null;
+        this.failedChunks = new AtomicInteger();
         this.faweExceptionReasonsUsed = new boolean[FaweException.Type.values().length];
         this.targetSize = Settings.settings().QUEUE.TARGET_SIZE;
     }
@@ -225,8 +253,11 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
         this.lastChunk.compareAndExchange(chunk, null);
         final long index = MathMan.pairInt(chunk.getX(), chunk.getZ());
         getChunkLock.lock();
-        chunks.remove(index, chunk);
-        getChunkLock.unlock();
+        try {
+            chunks.remove(index, chunk);
+        } finally {
+            getChunkLock.unlock();
+        }
         V future = submitUnchecked(chunk);
         submissions.add(future);
         return future;
@@ -240,7 +271,7 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
             if (chunk instanceof ChunkHolder<?> holder) {
                 long age = holder.initAge();
                 // Ensure we've given time for the chunk to be used - it was likely used for a reason!
-                if (age < 5) {
+                if (age < 5 && !Fawe.isTickThread()) {
                     try {
                         Thread.sleep(5 - age);
                     } catch (InterruptedException ignored) {
@@ -340,13 +371,16 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
             // If queueing is enabled AND either of the following
             //  - memory is low & queue size > num threads + 8
             //  - queue size > target size and primary queue has less than num threads submissions
+            //  - queue size > twice the target size, so a large edit does not end up in memory as a whole
             int targetSize = lowMem ? Settings.settings().QUEUE.PARALLEL_THREADS + 8 : this.targetSize;
-            if (enabledQueue && size > targetSize && (lowMem || Fawe.instance().getQueueHandler().isUnderutilized())) {
+            if (enabledQueue && size > targetSize && (lowMem || size > 2 * targetSize
+                    || Fawe.instance().getQueueHandler().isUnderutilized())) {
                 IQueueChunk toSubmit = chunks.removeFirst();
                 this.lastChunk.compareAndExchange(toSubmit, null);
                 final Future future = submitUnchecked(toSubmit);
-                if (future != null && !future.isDone()) {
-                    pollSubmissions(targetSize, lowMem);
+                if (future != null) {
+                    pollSubmissions(targetSize, lowMem || submissions.size() > 2 * targetSize);
+                    // Even if done: it may hold the future of what is left to do, or the reason why it failed
                     submissions.add(future);
                 }
             }
@@ -399,6 +433,10 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
     }
 
     private void pollSubmissions(int targetSize, boolean aggressive) {
+        if (Fawe.isTickThread() && !Fawe.isMainThread()) {
+            // What is waited for here is done by the main thread, which waits for this one
+            return;
+        }
         final int overflow = submissions.size() - targetSize;
         if (aggressive) {
             if (targetSize == 0) {
@@ -423,6 +461,7 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
                             if (e.getCause() instanceof FaweException) {
                                 Fawe.handleFaweException(faweExceptionReasonsUsed, (FaweException) e.getCause(), LOGGER);
                             } else {
+                                failedChunks.incrementAndGet();
                                 String message = e.getMessage();
                                 int hash = message != null ? message.hashCode() : 0;
                                 if (lastException != hash) {
@@ -455,7 +494,7 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
         Future first = submissions.poll();
         try {
             while (first != null) {
-                first = (Future) first.get();
+                first = (Future) Fawe.instance().getQueueHandler().join(first);
             }
         } catch (FaweException e) {
             Fawe.handleFaweException(faweExceptionReasonsUsed, e, LOGGER);
@@ -463,6 +502,7 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
             if (e.getCause() instanceof FaweException) {
                 Fawe.handleFaweException(faweExceptionReasonsUsed, (FaweException) e.getCause(), LOGGER);
             } else {
+                failedChunks.incrementAndGet();
                 String message = e.getMessage();
                 int hash = message != null ? message.hashCode() : 0;
                 if (lastException != hash) {
@@ -481,27 +521,22 @@ public class SingleThreadQueueExtent extends ExtentBatchProcessorHolder implemen
     public synchronized void flush() {
         if (!chunks.isEmpty()) {
             getChunkLock.lock();
-            if (MemUtil.isMemoryLimited()) {
+            try {
+                boolean lowMem = MemUtil.isMemoryLimited();
                 while (!chunks.isEmpty()) {
                     IQueueChunk chunk = chunks.removeFirst();
                     this.lastChunk.compareAndExchange(chunk, null);
                     final Future future = submitUnchecked(chunk);
-                    if (future != null && !future.isDone()) {
-                        pollSubmissions(Settings.settings().QUEUE.PARALLEL_THREADS, true);
+                    if (future != null) {
+                        if (lowMem) {
+                            pollSubmissions(Settings.settings().QUEUE.PARALLEL_THREADS, true);
+                        }
                         submissions.add(future);
                     }
                 }
-            } else {
-                while (!chunks.isEmpty()) {
-                    IQueueChunk chunk = chunks.removeFirst();
-                    this.lastChunk.compareAndExchange(chunk, null);
-                    final Future future = submitUnchecked(chunk);
-                    if (future != null && !future.isDone()) {
-                        submissions.add(future);
-                    }
-                }
+            } finally {
+                getChunkLock.unlock();
             }
-            getChunkLock.unlock();
         }
         pollSubmissions(0, true);
     }
